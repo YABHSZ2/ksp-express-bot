@@ -1,8 +1,11 @@
 """
-KSP Express Bot - v0.4: Database + Staff System
+KSP Express Bot - v0.5: Railway PostgreSQL + Staff System
 """
 import os
+import json
 import logging
+import psycopg2
+from psycopg2 import pool as pgpool
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
     ApplicationBuilder, CommandHandler, CallbackQueryHandler,
@@ -15,20 +18,147 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger("KSP")
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
-SUPABASE_URL = os.getenv("SUPABASE_URL", "").strip()
-SUPABASE_KEY = os.getenv("SUPABASE_KEY", "").strip()
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 
-# ------------------ Supabase ------------------
-sb = None
+# ------------------ Connection Pool ------------------
+db_pool = None
 try:
-    if SUPABASE_URL and SUPABASE_KEY:
-        from supabase import create_client
-        sb = create_client(SUPABASE_URL, SUPABASE_KEY)
-        logger.info("✅ Supabase connected")
+    if DATABASE_URL:
+        db_pool = pgpool.SimpleConnectionPool(1, 10, DATABASE_URL)
+        logger.info("✅ PostgreSQL pool created")
     else:
-        logger.warning("⚠️ Supabase not configured - memory only")
+        logger.warning("⚠️ DATABASE_URL not set — memory mode only")
 except Exception as e:
-    logger.error("❌ Supabase init failed: %s", e)
+    logger.error("❌ DB pool init failed: %s", e)
+
+def get_conn():
+    return db_pool.getconn()
+
+def release_conn(conn):
+    try:
+        db_pool.putconn(conn)
+    except Exception:
+        pass
+
+def init_db():
+    if not db_pool:
+        return
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS users (
+                    user_id BIGINT PRIMARY KEY,
+                    first_name TEXT,
+                    username TEXT,
+                    lang TEXT DEFAULT 'ar',
+                    created_at TIMESTAMPTZ DEFAULT NOW(),
+                    last_seen TIMESTAMPTZ DEFAULT NOW()
+                );
+                CREATE TABLE IF NOT EXISTS carts (
+                    user_id BIGINT PRIMARY KEY,
+                    items JSONB DEFAULT '{}'::jsonb,
+                    updated_at TIMESTAMPTZ DEFAULT NOW()
+                );
+                CREATE TABLE IF NOT EXISTS orders (
+                    id BIGSERIAL PRIMARY KEY,
+                    user_id BIGINT NOT NULL,
+                    items JSONB NOT NULL,
+                    total NUMERIC NOT NULL,
+                    status TEXT DEFAULT 'pending',
+                    created_at TIMESTAMPTZ DEFAULT NOW()
+                );
+            """)
+            conn.commit()
+        logger.info("✅ DB tables ready")
+    except Exception as e:
+        conn.rollback()
+        logger.error("❌ init_db: %s", e)
+    finally:
+        release_conn(conn)
+
+# ------------------ DB Helpers ------------------
+def db_upsert_user(uid, first_name, username, lang):
+    if not db_pool: return
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("""
+                INSERT INTO users (user_id, first_name, username, lang, last_seen)
+                VALUES (%s, %s, %s, %s, NOW())
+                ON CONFLICT (user_id) DO UPDATE SET
+                    first_name = EXCLUDED.first_name,
+                    username = EXCLUDED.username,
+                    lang = EXCLUDED.lang,
+                    last_seen = NOW();
+            """, (uid, first_name or "", username or "", lang or "ar"))
+            conn.commit()
+    except Exception as e:
+        conn.rollback()
+        logger.error("DB upsert_user: %s", e)
+    finally:
+        release_conn(conn)
+
+def db_get_lang(uid):
+    if not db_pool: return None
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT lang FROM users WHERE user_id = %s LIMIT 1;", (uid,))
+            row = cur.fetchone()
+            return row[0] if row else None
+    except Exception as e:
+        logger.error("DB get_lang: %s", e)
+        return None
+    finally:
+        release_conn(conn)
+
+def db_save_cart(uid, cart):
+    if not db_pool: return
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("""
+                INSERT INTO carts (user_id, items, updated_at)
+                VALUES (%s, %s::jsonb, NOW())
+                ON CONFLICT (user_id) DO UPDATE SET
+                    items = EXCLUDED.items,
+                    updated_at = NOW();
+            """, (uid, json.dumps(cart)))
+            conn.commit()
+    except Exception as e:
+        conn.rollback()
+        logger.error("DB save_cart: %s", e)
+    finally:
+        release_conn(conn)
+
+def db_load_cart(uid):
+    if not db_pool: return {}
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT items FROM carts WHERE user_id = %s LIMIT 1;", (uid,))
+            row = cur.fetchone()
+            return row[0] if row and row[0] else {}
+    except Exception as e:
+        logger.error("DB load_cart: %s", e)
+        return {}
+    finally:
+        release_conn(conn)
+
+def db_count(table):
+    if not db_pool: return -1
+    if table not in ("users", "carts", "orders"): return -1
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(f"SELECT COUNT(*) FROM {table};")
+            return cur.fetchone()[0]
+    except Exception as e:
+        logger.error("DB count %s: %s", table, e)
+        return -1
+    finally:
+        release_conn(conn)
 
 # ------------------ الموظفون ------------------
 STAFF = {
@@ -38,11 +168,8 @@ STAFF = {
     802142764:  {"name": "اسماعیلی",     "role": "manager"},
 }
 
-def staff_role(uid):
-    return STAFF.get(uid, {}).get("role")
-
-def staff_name(uid):
-    return STAFF.get(uid, {}).get("name")
+def staff_role(uid): return STAFF.get(uid, {}).get("role")
+def staff_name(uid): return STAFF.get(uid, {}).get("name")
 
 # ------------------ الفئات ------------------
 CATEGORIES = {
@@ -53,7 +180,6 @@ CATEGORIES = {
     "food":        {"ar": "🍯 أغذية",       "fa": "🍯 مواد غذایی",  "en": "🍯 Food"},
 }
 
-# ------------------ المنتجات ------------------
 PRODUCTS = {
     "carpet_1": {"category":"carpets","price":1200,"stock":5,"rating":4.9,
         "name":{"ar":"سجادة كاشان يدوية","fa":"فرش دستباف کاشان","en":"Kashan Handmade Carpet"},
@@ -164,48 +290,6 @@ def t(lang, key, **kw):
 def get_lang(context):
     return context.user_data.get("lang", "ar")
 
-# ------------------ قاعدة البيانات ------------------
-def db_upsert_user(uid, first_name, username, lang):
-    if not sb: return
-    try:
-        sb.table("users").upsert({
-            "user_id": uid, "first_name": first_name or "",
-            "username": username or "", "lang": lang or "ar",
-        }).execute()
-    except Exception as e:
-        logger.error("DB upsert_user: %s", e)
-
-def db_get_lang(uid):
-    if not sb: return None
-    try:
-        r = sb.table("users").select("lang").eq("user_id", uid).limit(1).execute()
-        return r.data[0]["lang"] if r.data else None
-    except Exception:
-        return None
-
-def db_save_cart(uid, cart):
-    if not sb: return
-    try:
-        sb.table("carts").upsert({"user_id": uid, "items": cart}).execute()
-    except Exception as e:
-        logger.error("DB save_cart: %s", e)
-
-def db_load_cart(uid):
-    if not sb: return {}
-    try:
-        r = sb.table("carts").select("items").eq("user_id", uid).limit(1).execute()
-        return r.data[0]["items"] if r.data else {}
-    except Exception:
-        return {}
-
-def db_count(table):
-    if not sb: return -1
-    try:
-        r = sb.table(table).select("*", count="exact").limit(0).execute()
-        return r.count or 0
-    except Exception:
-        return -1
-
 # ------------------ لوحات المفاتيح ------------------
 def lang_kb(back=False):
     kb = [
@@ -233,17 +317,13 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     logger.info("Start: %s (id=%s)", user.first_name, user.id)
 
-    # تحميل اللغة من DB
     if "lang" not in context.user_data:
         dl = db_get_lang(user.id)
         if dl: context.user_data["lang"] = dl
-
-    # تحميل السلة من DB
     if "cart" not in context.user_data:
         dc = db_load_cart(user.id)
         if dc: context.user_data["cart"] = dc
 
-    # حفظ/تحديث المستخدم
     db_upsert_user(user.id, user.first_name, user.username, context.user_data.get("lang"))
 
     if "lang" not in context.user_data:
@@ -269,9 +349,8 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     data = q.data
     lang = get_lang(context)
     uid = q.from_user.id
-    logger.info("Callback: %s from %s (lang=%s)", data, uid, lang)
+    logger.info("Callback: %s from %s", data, uid)
 
-    # --- تغيير اللغة ---
     if data.startswith("setlang_"):
         nl = data[8:]
         if nl not in T: nl = "ar"
@@ -283,35 +362,30 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    # --- قائمة رئيسية ---
     if data == "menu":
         await q.edit_message_text(
             t(lang, "welcome"), reply_markup=main_menu_kb(lang, uid), parse_mode=ParseMode.MARKDOWN,
         )
         return
 
-    # --- إعدادات ---
     if data == "settings":
         await q.edit_message_text(
             t(lang, "choose_lang"), reply_markup=lang_kb(True), parse_mode=ParseMode.MARKDOWN,
         )
         return
 
-    # --- تسوق ---
-    if data == "shop":       await show_categories(q, lang); return
+    if data == "shop":           await show_categories(q, lang); return
     if data.startswith("cat_"):  await show_category(q, context, data[4:]); return
     if data.startswith("prod_"): await show_product(q, context, data[5:]); return
     if data.startswith("add_"):  await add_to_cart(q, context, data[4:]); return
-    if data == "cart":       await show_cart(q, context); return
-    if data == "checkout":   await checkout(q, context); return
+    if data == "cart":           await show_cart(q, context); return
+    if data == "checkout":       await checkout(q, context); return
 
-    # --- لوحة الموظفين ---
-    if data == "admin":      await admin_panel(q, context); return
-    if data == "adm_stats":  await adm_stats(q, context); return
+    if data == "admin":          await admin_panel(q, context); return
+    if data == "adm_stats":      await adm_stats(q, context); return
     if data in ("adm_orders", "adm_users", "adm_staff"):
         await adm_placeholder(q, context, data); return
 
-    # --- قريباً ---
     if data in ("track", "wallet"):
         await q.edit_message_text(
             t(lang, "coming_soon", feature=t(lang, f"feature_{data}")),
@@ -362,7 +436,7 @@ async def add_to_cart(q, context, pid):
     if not p: return
     cart = context.user_data.setdefault("cart", {})
     cart[pid] = cart.get(pid, 0) + 1
-    db_save_cart(q.from_user.id, cart)  # ← حفظ فوري في DB
+    db_save_cart(q.from_user.id, cart)
     kb = [
         [InlineKeyboardButton(t(lang, "view_cart"), callback_data="cart")],
         [InlineKeyboardButton(t(lang, "continue"), callback_data="shop")],
@@ -407,7 +481,6 @@ async def checkout(q, context):
         parse_mode=ParseMode.MARKDOWN,
     )
 
-# ------------------ لوحة الموظفين ------------------
 async def admin_panel(q, context):
     uid = q.from_user.id
     role = staff_role(uid)
@@ -429,9 +502,9 @@ async def admin_panel(q, context):
 async def adm_stats(q, context):
     if not staff_role(q.from_user.id):
         await q.answer("⛔"); return
-    if not sb:
+    if not db_pool:
         await q.edit_message_text(
-            "⚠️ قاعدة البيانات غير متصلة.\nأضف SUPABASE_URL و SUPABASE_KEY في Railway.",
+            "⚠️ قاعدة البيانات غير متصلة.\nأضف DATABASE_URL في Railway Variables.",
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️", callback_data="admin")]]),
         )
         return
@@ -459,7 +532,7 @@ async def adm_placeholder(q, context, data):
         parse_mode=ParseMode.MARKDOWN,
     )
 
-async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def handle_text(update, context):
     lang = get_lang(context)
     await update.message.reply_text(t(lang, "use_start"))
 
@@ -470,6 +543,7 @@ async def error_handler(update, context):
 def main():
     if not BOT_TOKEN:
         raise SystemExit("❌ BOT_TOKEN not set in Railway Variables.")
+    init_db()
     app = ApplicationBuilder().token(BOT_TOKEN).concurrent_updates(True).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", start))
@@ -478,7 +552,7 @@ def main():
     app.add_handler(CallbackQueryHandler(handle_callback))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
     app.add_error_handler(error_handler)
-    logger.info("🚀 KSP Express Bot v0.4 starting (DB + Staff)...")
+    logger.info("🚀 KSP Express Bot v0.5 starting (Railway Postgres)...")
     app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=True)
 
 if __name__ == "__main__":
