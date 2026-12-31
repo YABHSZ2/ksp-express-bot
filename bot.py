@@ -1,19 +1,10 @@
-mkdir -p ~/ksp-express && cd ~/ksp-express && python3 -m venv venv && source venv/bin/activate && pip install --upgrade pip && pip install "python-telegram-bot[rate-limiter]==21.6" python-dotenv && cat > .env << 'EOF'
-BOT_TOKEN=ضع_توكن_البوت_هنا
-EOF
-cat > bot.py << 'PYEOF'
 """
 KSP Express Bot - Foundation v0.1
 Step 1: Minimal live bot with Arabic UX + Inline Keyboard
 """
 import os
 import logging
-from dotenv import load_dotenv
-from telegram import (
-    Update,
-    InlineKeyboardButton,
-    InlineKeyboardMarkup,
-)
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
     ApplicationBuilder,
     CommandHandler,
@@ -25,7 +16,6 @@ from telegram.ext import (
 from telegram.constants import ParseMode
 
 # ------------------ الإعداد ------------------
-load_dotenv()
 logging.basicConfig(
     format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
     level=logging.INFO,
@@ -47,7 +37,6 @@ WELCOME_AR = (
 
 # ------------------ المعالجات ------------------
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """نقطة الدخول: /start"""
     user = update.effective_user
     logger.info("New user started: %s (id=%s)", user.first_name, user.id)
 
@@ -74,9 +63,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """معالجة ضغطات الأزرار"""
     query = update.callback_query
-    await query.answer()  # لإيقاف مؤشر التحميل
+    await query.answer()
 
     data = query.data
     logger.info("Callback from user %s: %s", query.from_user.id, data)
@@ -91,14 +79,10 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     }
 
     text = responses.get(data, f"🚧 تم اختيار: `{data}`\n\n_هذه الميزة قيد التطوير._")
-    await query.edit_message_text(
-        text,
-        parse_mode=ParseMode.MARKDOWN,
-    )
+    await query.edit_message_text(text, parse_mode=ParseMode.MARKDOWN)
 
 
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """الرد على الرسائل النصية الحرة"""
     text = (update.message.text or "").strip()
     logger.info("Text from %s: %s", update.effective_user.id, text[:80])
 
@@ -116,10 +100,10 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> N
 
 # ------------------ التشغيل ------------------
 def main() -> None:
-    if not BOT_TOKEN or BOT_TOKEN == "ضع_توكن_البوت_هنا":
+    if not BOT_TOKEN:
         raise SystemExit(
             "❌ BOT_TOKEN غير مضبوط.\n"
-            "افتح ملف .env وضع توكن البوت من @BotFather ثم أعد التشغيل."
+            "أضف BOT_TOKEN في Railway → Variables."
         )
 
     app = (
@@ -141,10 +125,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-PYEOF
-echo ""
-echo "✅ تم إنشاء المشروع: ~/ksp-express"
-echo ""
-echo "📋 الخطوات الأخيرة:"
-echo "   1) عدّل الملف: ~/ksp-express/.env  (ضع التوكن من @BotFather)"
-echo "   2) شغّل البوت:  cd ~/ksp-express && source venv/bin/activate && python bot.py"
