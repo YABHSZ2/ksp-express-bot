@@ -1,4 +1,3 @@
 python-telegram-bot[rate-limiter]==21.6
 psycopg2-binary
-baleropy
 aiohttp
