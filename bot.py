@@ -1,12 +1,12 @@
 """
-KSP Express Bot v1.0 FINAL
+KSP Express Bot v1.1: Mandatory Start + Version Sync
 """
-import os, json, logging, asyncio, secrets
+import os, json, logging, asyncio, secrets, time
 import psycopg2
 from psycopg2 import pool as pgpool
 import aiohttp
 from aiohttp import web
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, Bot as TGBot
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, Bot as TGBot, BotCommand
 from telegram.constants import ParseMode
 
 logging.basicConfig(format="%(asctime)s | %(levelname)s | %(name)s | %(message)s", level=logging.INFO)
@@ -15,10 +15,7 @@ logger = logging.getLogger("KSP")
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 BALE_TOKEN = os.getenv("BALE_BOT_TOKEN", "").strip()
-
-# ✅ التعديل: يقرأ DATABASE_PUBLIC_URL أولاً ثم DATABASE_URL
 DATABASE_URL = os.getenv("DATABASE_PUBLIC_URL", "").strip() or os.getenv("DATABASE_URL", "").strip()
-
 PORT = int(os.getenv("PORT", "8080"))
 
 WEBHOOK_BASE_URL = os.getenv("WEBHOOK_BASE_URL", "").strip().rstrip("/")
@@ -29,6 +26,20 @@ if not WEBHOOK_BASE_URL:
 
 BALE_API = f"https://tapi.bale.ai/bot{BALE_TOKEN}" if BALE_TOKEN else ""
 
+# ---------- SESSION SYNC ----------
+BOT_SESSION_ID = secrets.token_hex(8)  # يتغير مع كل restart
+USER_SYNC_SESSION = {}                  # uid -> session_id
+
+def is_synced(uid):
+    """True إذا كان المستخدم جديد (بلا لغة) أو مُزامن مع الجلسة الحالية"""
+    if db_get_lang(uid) is None:
+        return True  # مستخدم جديد - سيُوجَّه لـ /start
+    return USER_SYNC_SESSION.get(uid) == BOT_SESSION_ID
+
+def mark_synced(uid):
+    USER_SYNC_SESSION[uid] = BOT_SESSION_ID
+
+# ---------- CACHES ----------
 USER_LANG_CACHE, CART_CACHE, LINK_CODES, AWAITING_LINK, LINKED_CACHE, ORDERS_CACHE = {}, {}, {}, {}, {}, []
 ORDERS_COUNTER = [1000]
 
@@ -311,7 +322,9 @@ T = {
         "link_enter":"📝 *أدخل رمز الربط:*", "link_success":"✅ *تم الربط!* سلتك الآن مشتركة.",
         "link_invalid":"❌ رمز غير صالح.","link_already":"⚠️ حسابك مرتبط بالفعل.",
         "admin_orders":"📦 الطلبات","admin_users":"👥 المستخدمون","admin_staff":"👔 الموظفون",
-        "admin_stats":"📊 إحصائيات","no_orders":"لا توجد طلبات بعد.","no_carts":"لا توجد سلات نشطة."},
+        "admin_stats":"📊 إحصائيات","no_orders":"لا توجد طلبات بعد.","no_carts":"لا توجد سلات نشطة.",
+        "need_refresh":"🔄 *تم تحديث البوت!*\n\nاضغط الزر أدناه للمتابعة.",
+        "refresh_btn":"🔄 تحديث الآن"},
     "fa": {"welcome":"🛍️ *به KSP Express خوش آمدید*\n\nبازار حاکمیتی محصولات اصیل ایرانی 🇮🇷\n\n_از منو انتخاب کنید:_",
         "choose_lang":"🌐 *زبان را انتخاب کنید:*","shop":"🛒 خرید کنید","cart":"🛍️ سبد خرید","track":"📦 پیگیری",
         "wallet":"💳 کیف پول","settings":"⚙️ تنظیمات","choose_category":"🛒 *دسته‌بندی:*",
@@ -329,7 +342,9 @@ T = {
         "link_enter":"📝 *کد اتصال را وارد کنید:*", "link_success":"✅ *متصل شد!*",
         "link_invalid":"❌ کد نامعتبر.","link_already":"⚠️ قبلاً متصل شده.",
         "admin_orders":"📦 سفارشات","admin_users":"👥 کاربران","admin_staff":"👔 کارمندان",
-        "admin_stats":"📊 آمار","no_orders":"سفارشی نیست.","no_carts":"سبد فعالی نیست."},
+        "admin_stats":"📊 آمار","no_orders":"سفارشی نیست.","no_carts":"سبد فعالی نیست.",
+        "need_refresh":"🔄 *بله به‌روزرسانی شد!*\n\nبرای ادامه دکمه زیر را بزنید.",
+        "refresh_btn":"🔄 به‌روزرسانی"},
     "en": {"welcome":"🛍️ *Welcome to KSP Express*\n\nSovereign marketplace for authentic Iranian products 🇮🇷\n\n_Choose from menu:_",
         "choose_lang":"🌐 *Choose language:*","shop":"🛒 Shop Now","cart":"🛍️ My Cart","track":"📦 Track",
         "wallet":"💳 Wallet","settings":"⚙️ Settings","choose_category":"🛒 *Category:*",
@@ -347,7 +362,9 @@ T = {
         "link_enter":"📝 *Enter code:*", "link_success":"✅ *Linked!*",
         "link_invalid":"❌ Invalid.","link_already":"⚠️ Already linked.",
         "admin_orders":"📦 Orders","admin_users":"👥 Users","admin_staff":"👔 Staff",
-        "admin_stats":"📊 Stats","no_orders":"No orders.","no_carts":"No active carts."},
+        "admin_stats":"📊 Stats","no_orders":"No orders.","no_carts":"No active carts.",
+        "need_refresh":"🔄 *Bot updated!*\n\nPress the button below to continue.",
+        "refresh_btn":"🔄 Refresh Now"},
 }
 
 def t(lang, key, **kw):
@@ -380,13 +397,23 @@ def settings_rows(lang, uid):
     rows.append([(t(lang, "back_main"), "menu")])
     return rows
 
+def refresh_prompt(uid):
+    """رسالة إجبارية للتحديث"""
+    lang = db_get_lang(uid) or "ar"
+    return (t(lang, "need_refresh"), kb_dict([[(t(lang, "refresh_btn"), "force_refresh")]]))
+
 def biz_start(uid, fn="", un="", plat="telegram"):
+    mark_synced(uid)  # ✅ /start يُزامن دائماً
     db_upsert_user(uid, fn, un, None, plat)
     lang = db_get_lang(uid)
     if not lang: return (T["ar"]["choose_lang"], kb_dict(lang_rows()))
     return (T[lang]["welcome"], kb_dict(main_menu_rows(lang, uid)))
 
 def biz_text(uid, text, plat="telegram", fn="", un=""):
+    # فحص الإصدار أولاً
+    if not is_synced(uid):
+        return refresh_prompt(uid)
+    
     if AWAITING_LINK.get(uid):
         code = text.strip().upper()
         if code in LINK_CODES:
@@ -402,14 +429,29 @@ def biz_text(uid, text, plat="telegram", fn="", un=""):
     return (t(lang, "use_start"), kb_dict(main_menu_rows(lang, uid)))
 
 def biz_callback(uid, data, fn="", un="", plat="telegram"):
-    db_upsert_user(uid, fn, un, None, plat)
-    lang = db_get_lang(uid) or "ar"
-
+    # 1) زر التحديث الإجباري
+    if data == "force_refresh":
+        mark_synced(uid)
+        db_upsert_user(uid, fn, un, None, plat)
+        lang = db_get_lang(uid) or "ar"
+        return (T[lang]["welcome"], kb_dict(main_menu_rows(lang, uid)))
+    
+    # 2) اختيار اللغة - يُزامن (للمستخدمين الجدد)
     if data.startswith("setlang_"):
         nl = data[8:]
         if nl not in T: nl = "ar"
+        mark_synced(uid)
         db_upsert_user(uid, fn, un, nl, plat)
         return (T[nl]["welcome"], kb_dict(main_menu_rows(nl, uid)))
+    
+    # 3) فحص الإصدار لكل الأزرار الأخرى
+    if not is_synced(uid):
+        return refresh_prompt(uid)
+    
+    # 4) باقي المنطق
+    db_upsert_user(uid, fn, un, None, plat)
+    lang = db_get_lang(uid) or "ar"
+
     if data == "menu": return (T[lang]["welcome"], kb_dict(main_menu_rows(lang, uid)))
     if data == "settings": return (f"⚙️ *{t(lang, 'settings')}*", kb_dict(settings_rows(lang, uid)))
     if data == "settings_lang": return (t(lang, "choose_lang"), kb_dict(lang_rows()))
@@ -545,10 +587,15 @@ async def tg_webhook(request):
         update = Update.de_json(data, tg_bot)
         if update.message and update.message.text:
             txt = update.message.text.strip(); u = update.effective_user; uid = u.id
-            if txt.startswith(("/start", "/help", "/shop")):
+            if txt.startswith(("/start", "/help")):
                 text, kb = biz_start(uid, u.first_name or "", u.username or "", "telegram")
+            elif txt.startswith("/shop"):
+                text, kb = biz_callback(uid, "shop", u.first_name or "", u.username or "", "telegram")
             elif txt.startswith("/lang"):
-                lang = db_get_lang(uid) or "ar"; text, kb = t(lang, "choose_lang"), kb_dict(lang_rows())
+                if not is_synced(uid):
+                    text, kb = refresh_prompt(uid)
+                else:
+                    lang = db_get_lang(uid) or "ar"; text, kb = t(lang, "choose_lang"), kb_dict(lang_rows())
             else:
                 text, kb = biz_text(uid, txt, "telegram", u.first_name or "", u.username or "")
             await tg_send(update.message.chat_id, text, kb)
@@ -590,10 +637,15 @@ async def bale_webhook(request):
             msg = data["message"]; u = msg.get("from", {}); uid = u.get("id")
             fn = u.get("first_name", "") or ""; un = u.get("username", "") or ""
             txt = (msg.get("text") or "").strip(); chat_id = msg.get("chat", {}).get("id", uid)
-            if txt.startswith(("/start", "/help", "/shop")):
+            if txt.startswith(("/start", "/help")):
                 text, kb = biz_start(uid, fn, un, "bale")
+            elif txt.startswith("/shop"):
+                text, kb = biz_callback(uid, "shop", fn, un, "bale")
             elif txt.startswith("/lang"):
-                lang = db_get_lang(uid) or "ar"; text, kb = t(lang, "choose_lang"), kb_dict(lang_rows())
+                if not is_synced(uid):
+                    text, kb = refresh_prompt(uid)
+                else:
+                    lang = db_get_lang(uid) or "ar"; text, kb = t(lang, "choose_lang"), kb_dict(lang_rows())
             else:
                 text, kb = biz_text(uid, txt, "bale", fn, un)
             await bale_send(chat_id, text, kb)
@@ -615,11 +667,22 @@ async def main():
     init_db()
     if not BOT_TOKEN: raise SystemExit("❌ BOT_TOKEN missing")
     tg_bot = TGBot(token=BOT_TOKEN)
-    if not WEBHOOK_BASE_URL: raise SystemExit("❌ WEBHOOK_BASE_URL missing - enable Public Domain")
+    if not WEBHOOK_BASE_URL: raise SystemExit("❌ WEBHOOK_BASE_URL missing")
     try:
         await tg_bot.set_webhook(f"{WEBHOOK_BASE_URL}/tg/webhook", drop_pending_updates=True)
         logger.info("✅ TG webhook: %s/tg/webhook", WEBHOOK_BASE_URL)
     except Exception as e: logger.error("❌ TG webhook: %s", e)
+    # Bot commands menu (persistent ☰ button)
+    try:
+        await tg_bot.set_my_commands([
+            BotCommand("start", "🔄 بدء / تحديث البوت"),
+            BotCommand("shop", "🛒 التسوق"),
+            BotCommand("lang", "🌐 تغيير اللغة"),
+            BotCommand("help", "❓ مساعدة"),
+        ])
+        logger.info("✅ Bot commands menu set")
+    except Exception as e:
+        logger.warning("⚠️ Commands failed: %s", e)
     if BALE_TOKEN:
         r = await bale_api_call("setWebhook", {"url": f"{WEBHOOK_BASE_URL}/bale/webhook"})
         logger.info("✅ Bale webhook: %s", r)
@@ -629,7 +692,8 @@ async def main():
     app.router.add_get("/", lambda r: web.Response(text="KSP Express Running"))
     runner = web.AppRunner(app); await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", PORT); await site.start()
-    logger.info("🚀 v1.0 on port %d (DB=%s, TG=%s, Bale=%s)", PORT, "OK" if db_pool else "MEM", bool(BOT_TOKEN), bool(BALE_TOKEN))
+    logger.info("🚀 v1.1 on port %d (DB=%s, TG=%s, Bale=%s, session=%s)",
+                PORT, "OK" if db_pool else "MEM", bool(BOT_TOKEN), bool(BALE_TOKEN), BOT_SESSION_ID)
     await asyncio.Event().wait()
 
 if __name__ == "__main__":
