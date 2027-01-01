@@ -1,5 +1,5 @@
 """
-KSP Express Bot - v0.6: Unified Gateway (Telegram + Bale + Railway Postgres)
+KSP Express Bot - v0.7: Unified Gateway + In-Memory Fallback
 """
 import os
 import json
@@ -27,9 +27,13 @@ if not WEBHOOK_BASE_URL:
     domain = os.getenv("RAILWAY_PUBLIC_DOMAIN", "").strip()
     if domain:
         WEBHOOK_BASE_URL = f"https://{domain}"
-        logger.info("🔍 Auto-detected Railway domain: %s", WEBHOOK_BASE_URL)
+        logger.info("🔍 Auto-detected domain: %s", WEBHOOK_BASE_URL)
 
 BALE_API = f"https://tapi.bale.ai/bot{BALE_TOKEN}"
+
+# ---------- IN-MEMORY CACHE (FALLBACK) ----------
+USER_LANG_CACHE = {}   # uid -> lang
+CART_CACHE = {}        # uid -> {pid: qty}
 
 # ---------- DB POOL ----------
 db_pool = None
@@ -53,6 +57,7 @@ def release_conn(conn):
 
 def init_db():
     if not db_pool:
+        logger.warning("⚠️ init_db skipped (no DB)")
         return
     conn = get_conn()
     try:
@@ -88,97 +93,118 @@ def init_db():
     finally:
         release_conn(conn)
 
+# ---------- DB HELPERS (WITH MEMORY FALLBACK) ----------
 def db_upsert_user(uid, first_name, username, lang=None):
+    # Always update memory first
+    if lang is not None:
+        USER_LANG_CACHE[uid] = lang
     if not db_pool: return
-    conn = get_conn()
     try:
-        with conn.cursor() as cur:
-            if lang is None:
-                cur.execute("""
-                    INSERT INTO users (user_id, first_name, username, last_seen)
-                    VALUES (%s, %s, %s, NOW())
-                    ON CONFLICT (user_id) DO UPDATE SET
-                        first_name = EXCLUDED.first_name,
-                        username = EXCLUDED.username,
-                        last_seen = NOW();
-                """, (uid, first_name or "", username or ""))
-            else:
-                cur.execute("""
-                    INSERT INTO users (user_id, first_name, username, lang, last_seen)
-                    VALUES (%s, %s, %s, %s, NOW())
-                    ON CONFLICT (user_id) DO UPDATE SET
-                        first_name = EXCLUDED.first_name,
-                        username = EXCLUDED.username,
-                        lang = EXCLUDED.lang,
-                        last_seen = NOW();
-                """, (uid, first_name or "", username or "", lang))
-            conn.commit()
+        conn = get_conn()
+        try:
+            with conn.cursor() as cur:
+                if lang is None:
+                    cur.execute("""
+                        INSERT INTO users (user_id, first_name, username, last_seen)
+                        VALUES (%s, %s, %s, NOW())
+                        ON CONFLICT (user_id) DO UPDATE SET
+                            first_name = EXCLUDED.first_name,
+                            username = EXCLUDED.username,
+                            last_seen = NOW();
+                    """, (uid, first_name or "", username or ""))
+                else:
+                    cur.execute("""
+                        INSERT INTO users (user_id, first_name, username, lang, last_seen)
+                        VALUES (%s, %s, %s, %s, NOW())
+                        ON CONFLICT (user_id) DO UPDATE SET
+                            first_name = EXCLUDED.first_name,
+                            username = EXCLUDED.username,
+                            lang = EXCLUDED.lang,
+                            last_seen = NOW();
+                    """, (uid, first_name or "", username or "", lang))
+                conn.commit()
+        finally:
+            release_conn(conn)
     except Exception as e:
-        conn.rollback()
-        logger.error("DB upsert_user: %s", e)
-    finally:
-        release_conn(conn)
+        logger.warning("DB upsert_user (memory fallback): %s", e)
 
 def db_get_lang(uid):
+    # Memory first
+    if uid in USER_LANG_CACHE:
+        return USER_LANG_CACHE[uid]
     if not db_pool: return None
-    conn = get_conn()
     try:
-        with conn.cursor() as cur:
-            cur.execute("SELECT lang FROM users WHERE user_id = %s LIMIT 1;", (uid,))
-            row = cur.fetchone()
-            return row[0] if row else None
+        conn = get_conn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT lang FROM users WHERE user_id = %s LIMIT 1;", (uid,))
+                row = cur.fetchone()
+                if row and row[0]:
+                    USER_LANG_CACHE[uid] = row[0]
+                    return row[0]
+                return None
+        finally:
+            release_conn(conn)
     except Exception as e:
-        logger.error("DB get_lang: %s", e)
+        logger.warning("DB get_lang: %s", e)
         return None
-    finally:
-        release_conn(conn)
 
 def db_save_cart(uid, cart):
+    # ALWAYS update memory first
+    CART_CACHE[uid] = dict(cart)
     if not db_pool: return
-    conn = get_conn()
     try:
-        with conn.cursor() as cur:
-            cur.execute("""
-                INSERT INTO carts (user_id, items, updated_at)
-                VALUES (%s, %s::jsonb, NOW())
-                ON CONFLICT (user_id) DO UPDATE SET
-                    items = EXCLUDED.items,
-                    updated_at = NOW();
-            """, (uid, json.dumps(cart)))
-            conn.commit()
+        conn = get_conn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute("""
+                    INSERT INTO carts (user_id, items, updated_at)
+                    VALUES (%s, %s::jsonb, NOW())
+                    ON CONFLICT (user_id) DO UPDATE SET
+                        items = EXCLUDED.items,
+                        updated_at = NOW();
+                """, (uid, json.dumps(cart)))
+                conn.commit()
+        finally:
+            release_conn(conn)
     except Exception as e:
-        conn.rollback()
-        logger.error("DB save_cart: %s", e)
-    finally:
-        release_conn(conn)
+        logger.warning("DB save_cart (memory fallback): %s", e)
 
 def db_load_cart(uid):
+    # Memory first - key fix!
+    if uid in CART_CACHE:
+        return dict(CART_CACHE[uid])
     if not db_pool: return {}
-    conn = get_conn()
     try:
-        with conn.cursor() as cur:
-            cur.execute("SELECT items FROM carts WHERE user_id = %s LIMIT 1;", (uid,))
-            row = cur.fetchone()
-            return row[0] if row and row[0] else {}
+        conn = get_conn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT items FROM carts WHERE user_id = %s LIMIT 1;", (uid,))
+                row = cur.fetchone()
+                if row and row[0]:
+                    CART_CACHE[uid] = dict(row[0])
+                    return dict(row[0])
+                return {}
+        finally:
+            release_conn(conn)
     except Exception as e:
-        logger.error("DB load_cart: %s", e)
+        logger.warning("DB load_cart: %s", e)
         return {}
-    finally:
-        release_conn(conn)
 
 def db_count(table):
     if not db_pool: return -1
     if table not in ("users", "carts", "orders"): return -1
-    conn = get_conn()
     try:
-        with conn.cursor() as cur:
-            cur.execute(f"SELECT COUNT(*) FROM {table};")
-            return cur.fetchone()[0]
+        conn = get_conn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(f"SELECT COUNT(*) FROM {table};")
+                return cur.fetchone()[0]
+        finally:
+            release_conn(conn)
     except Exception as e:
-        logger.error("DB count: %s", e)
+        logger.warning("DB count: %s", e)
         return -1
-    finally:
-        release_conn(conn)
 
 # ---------- STAFF ----------
 STAFF = {
@@ -306,7 +332,7 @@ def t(lang, key, **kw):
     s = T.get(lang, T["ar"]).get(key, T["ar"].get(key, key))
     return s.format(**kw) if kw else s
 
-# ---------- KEYBOARD HELPERS ----------
+# ---------- KEYBOARDS ----------
 def kb_dict(rows):
     return {"inline_keyboard": [[{"text": tx, "callback_data": d} for tx, d in row] for row in rows]}
 
@@ -437,12 +463,11 @@ def biz_callback(uid, data, first_name="", username=""):
 
     if data == "adm_stats":
         if not staff_role(uid): return (None, None)
-        if not db_pool:
-            return ("⚠️ قاعدة البيانات غير متصلة.", kb_dict([[("⬅️", "admin")]]))
         users = db_count("users")
         orders = db_count("orders")
         carts = db_count("carts")
-        text = f"📊 *الإحصائيات*\n\n👥 المستخدمون: {users}\n🛒 السلات: {carts}\n📦 الطلبات: {orders}"
+        db_status = "✅ متصلة" if db_pool else "⚠️ ذاكرة فقط"
+        text = f"📊 *الإحصائيات*\n\n🗄️ DB: {db_status}\n👥 المستخدمون: {users}\n🛒 السلات: {carts}\n📦 الطلبات: {orders}"
         return (text, kb_dict([[("⬅️ رجوع", "admin")]]))
 
     if data == "adm_orders":
@@ -479,9 +504,8 @@ async def tg_send(chat_id, text, kb_data=None, edit_msg_id=None):
             await tg_bot.send_message(
                 chat_id=chat_id, text=text, reply_markup=kb, parse_mode=ParseMode.MARKDOWN)
     except Exception as e:
-        err = str(e).lower()
-        if "message is not modified" in err:
-            return  # ignore
+        if "message is not modified" in str(e).lower():
+            return
         logger.error("TG send: %s", e)
 
 async def tg_webhook(request):
@@ -601,36 +625,30 @@ async def main():
     tg_bot = TGBot(token=BOT_TOKEN)
 
     if not WEBHOOK_BASE_URL:
-        raise SystemExit(
-            "❌ WEBHOOK_BASE_URL غير مضبوط.\n"
-            "أضف WEBHOOK_BASE_URL في Railway Variables\n"
-            "أو فعّل Public Domain من Settings → Networking"
-        )
+        raise SystemExit("❌ WEBHOOK_BASE_URL غير مضبوط - فعّل Public Domain")
 
-    # Register Telegram webhook
     try:
         await tg_bot.set_webhook(f"{WEBHOOK_BASE_URL}/tg/webhook", drop_pending_updates=True)
-        logger.info("✅ Telegram webhook set: %s/tg/webhook", WEBHOOK_BASE_URL)
+        logger.info("✅ Telegram webhook: %s/tg/webhook", WEBHOOK_BASE_URL)
     except Exception as e:
-        logger.error("❌ Telegram webhook failed: %s", e)
+        logger.error("❌ TG webhook failed: %s", e)
 
-    # Register Bale webhook
     if BALE_TOKEN:
         r = await bale_api_call("setWebhook", {"url": f"{WEBHOOK_BASE_URL}/bale/webhook"})
         logger.info("✅ Bale webhook set: %s", r)
     else:
-        logger.warning("⚠️ BALE_BOT_TOKEN not set - Bale disabled")
+        logger.warning("⚠️ BALE_BOT_TOKEN not set")
 
-    # HTTP server
     app = web.Application()
     app.router.add_post("/tg/webhook", tg_webhook)
     app.router.add_post("/bale/webhook", bale_webhook)
-    app.router.add_get("/", lambda r: web.Response(text="KSP Express Gateway Running"))
+    app.router.add_get("/", lambda r: web.Response(text="KSP Express Running"))
     runner = web.AppRunner(app)
     await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", PORT)
     await site.start()
-    logger.info("🚀 Gateway on port %d (TG=%s, Bale=%s)", PORT, bool(BOT_TOKEN), bool(BALE_TOKEN))
+    logger.info("🚀 Gateway on port %d (DB=%s, TG=%s, Bale=%s)",
+                PORT, "OK" if db_pool else "MEM", bool(BOT_TOKEN), bool(BALE_TOKEN))
 
     await asyncio.Event().wait()
 
