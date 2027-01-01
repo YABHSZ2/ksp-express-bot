@@ -15,7 +15,10 @@ logger = logging.getLogger("KSP")
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 BALE_TOKEN = os.getenv("BALE_BOT_TOKEN", "").strip()
-DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+
+# ✅ التعديل: يقرأ DATABASE_PUBLIC_URL أولاً ثم DATABASE_URL
+DATABASE_URL = os.getenv("DATABASE_PUBLIC_URL", "").strip() or os.getenv("DATABASE_URL", "").strip()
+
 PORT = int(os.getenv("PORT", "8080"))
 
 WEBHOOK_BASE_URL = os.getenv("WEBHOOK_BASE_URL", "").strip().rstrip("/")
