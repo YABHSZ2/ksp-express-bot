@@ -1,5 +1,5 @@
 """
-KSP Express Bot v1.3: Backup + Feedback + Product Management
+KSP Express Bot v1.4: Smart Search + Favorites
 """
 import os, json, logging, asyncio, secrets, io, gzip
 from datetime import datetime, timezone
@@ -24,28 +24,37 @@ if not WEBHOOK_BASE_URL:
     if d: WEBHOOK_BASE_URL = f"https://{d}"
 BALE_API = f"https://tapi.bale.ai/bot{BALE_TOKEN}" if BALE_TOKEN else ""
 
-# ---------- BACKUP CONFIG (S3/R2) ----------
+# ---------- BACKUP CONFIG ----------
 S3_ENDPOINT = os.getenv("R2_ENDPOINT", "").strip()
 S3_BUCKET = os.getenv("R2_BUCKET_NAME", "").strip()
 S3_ACCESS = os.getenv("R2_ACCESS_KEY", "").strip()
 S3_SECRET = os.getenv("R2_SECRET_KEY", "").strip()
 BACKUP_PREFIX = os.getenv("BACKUP_PREFIX", "ksp-backups/").strip()
-
 BACKUP_ENABLED = bool(S3_ENDPOINT and S3_BUCKET and S3_ACCESS and S3_SECRET)
 
-# ---------- SESSION SYNC ----------
+# ---------- STATES ----------
 BOT_SESSION_ID = secrets.token_hex(8)
 USER_SYNC_SESSION = {}
+AWAITING_SEARCH = set()
+AWAITING_FEEDBACK = set()
+AWAITING_PRODUCT = {}
+AWAITING_LINK = {}
+FAVORITES_CACHE = {}
+USER_LANG_CACHE, CART_CACHE, LINK_CODES, LINKED_CACHE, ORDERS_CACHE = {}, {}, {}, {}, {}
+ORDERS_COUNTER = [1000]
+
+def clear_states(uid):
+    AWAITING_SEARCH.discard(uid)
+    AWAITING_FEEDBACK.discard(uid)
+    AWAITING_PRODUCT.pop(uid, None)
+    AWAITING_LINK.pop(uid, None)
+
 def is_synced(uid):
     if db_get_lang(uid) is None: return True
     return USER_SYNC_SESSION.get(uid) == BOT_SESSION_ID
 def mark_synced(uid): USER_SYNC_SESSION[uid] = BOT_SESSION_ID
 
-USER_LANG_CACHE, CART_CACHE, LINK_CODES, AWAITING_LINK, LINKED_CACHE, ORDERS_CACHE = {}, {}, {}, {}, {}, []
-AWAITING_FEEDBACK = set()          # uid -> في انتظار نص اقتراح
-AWAITING_PRODUCT = {}              # uid -> {step, data}
-ORDERS_COUNTER = [1000]
-
+# ---------- DB ----------
 db_pool = None
 try:
     if DATABASE_URL:
@@ -78,10 +87,11 @@ def init_db():
                 CREATE TABLE IF NOT EXISTS feedback (id BIGSERIAL PRIMARY KEY, user_id BIGINT, text TEXT, created_at TIMESTAMPTZ DEFAULT NOW());
                 CREATE TABLE IF NOT EXISTS products (id TEXT PRIMARY KEY, category TEXT, price NUMERIC, stock INT, rating NUMERIC DEFAULT 5,
                     image TEXT, name_ar TEXT, name_fa TEXT, name_en TEXT, desc_ar TEXT, desc_fa TEXT, desc_en TEXT, created_at TIMESTAMPTZ DEFAULT NOW());
+                CREATE TABLE IF NOT EXISTS favorites (user_id BIGINT NOT NULL, product_id TEXT NOT NULL,
+                    created_at TIMESTAMPTZ DEFAULT NOW(), PRIMARY KEY (user_id, product_id));
             """)
             c.commit()
         logger.info("✅ DB tables ready")
-        # تحميل المنتجات من DB (إن وجدت) ودمجها مع الافتراضية
         load_products_from_db()
     except Exception as e:
         c.rollback(); logger.error("❌ init_db: %s", e)
@@ -102,7 +112,7 @@ def load_products_from_db():
                 "name": {"ar": nar or "", "fa": nfa or "", "en": nen or ""},
                 "desc": {"ar": dar or "", "fa": dfa or "", "en": den or ""},
             }
-        logger.info("✅ Loaded %d products from DB", len(rows))
+        if rows: logger.info("✅ Loaded %d products from DB", len(rows))
     except Exception as e:
         logger.error("load_products: %s", e)
     finally: release_conn(c)
@@ -123,6 +133,59 @@ def db_save_product(pid, cat, price, stock, image, nar, nfa, nen, dar, dfa, den)
     except Exception as e: c.rollback(); logger.error("save_product: %s", e); return False
     finally: release_conn(c)
 
+# ---------- FAVORITES DB ----------
+def db_add_favorite(uid, pid):
+    FAVORITES_CACHE.setdefault(uid, set()).add(pid)
+    if not db_pool: return
+    c = get_conn()
+    try:
+        with c.cursor() as cur:
+            cur.execute("INSERT INTO favorites (user_id,product_id) VALUES (%s,%s) ON CONFLICT DO NOTHING;", (uid, pid))
+            c.commit()
+    except Exception as e: logger.warning("fav_add: %s", e)
+    finally: release_conn(c)
+
+def db_remove_favorite(uid, pid):
+    FAVORITES_CACHE.setdefault(uid, set()).discard(pid)
+    if not db_pool: return
+    c = get_conn()
+    try:
+        with c.cursor() as cur:
+            cur.execute("DELETE FROM favorites WHERE user_id=%s AND product_id=%s;", (uid, pid))
+            c.commit()
+    except: pass
+    finally: release_conn(c)
+
+def db_is_favorite(uid, pid):
+    if uid in FAVORITES_CACHE: return pid in FAVORITES_CACHE[uid]
+    if not db_pool: return False
+    c = get_conn()
+    try:
+        with c.cursor() as cur:
+            cur.execute("SELECT 1 FROM favorites WHERE user_id=%s AND product_id=%s LIMIT 1;", (uid, pid))
+            r = cur.fetchone()
+            if r:
+                FAVORITES_CACHE.setdefault(uid, set()).add(pid)
+                return True
+            return False
+    except: return False
+    finally: release_conn(c)
+
+def db_get_favorites(uid):
+    if uid in FAVORITES_CACHE: return list(FAVORITES_CACHE[uid])
+    if not db_pool: return []
+    c = get_conn()
+    try:
+        with c.cursor() as cur:
+            cur.execute("SELECT product_id FROM favorites WHERE user_id=%s;", (uid,))
+            rows = cur.fetchall()
+            pids = [r[0] for r in rows]
+            FAVORITES_CACHE[uid] = set(pids)
+            return pids
+    except: return []
+    finally: release_conn(c)
+
+# ---------- USER DB ----------
 def db_upsert_user(uid, fn, un, lang=None, plat="telegram"):
     if lang: USER_LANG_CACHE[uid] = lang
     if not db_pool: return
@@ -281,42 +344,6 @@ def db_count(table):
     except: return -1
     finally: release_conn(c)
 
-# ---------- BACKUP ----------
-def do_backup():
-    """نسخة احتياطية كاملة: يأخذ pg_dump ويرفعه إلى S3/R2. يعيد (نجاح؟، رسالة)."""
-    if not db_pool: return (False, "❌ قاعدة البيانات غير متصلة")
-    if not BACKUP_ENABLED: return (False, "⚠️ إعدادات S3/R2 غير مكتملة")
-    try:
-        import subprocess, tempfile, os as _os
-        # استخدم pg_dump من النظام
-        timestamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-        fname = f"{BACKUP_PREFIX}ksp-{timestamp}.sql.gz"
-        with tempfile.NamedTemporaryFile(suffix=".sql", delete=False) as tmp:
-            tmp_path = tmp.name
-        try:
-            # pg_dump
-            env = _os.environ.copy()
-            # استخدم DATABASE_URL العام (الموجود في البيئة)
-            res = subprocess.run(["pg_dump", "--no-owner", "--no-privileges", DATABASE_URL],
-                                 capture_output=True, text=True, timeout=300, env=env)
-            if res.returncode != 0:
-                return (False, f"❌ pg_dump فشل: {res.stderr[:200]}")
-            # اضغط المحتوى
-            compressed = gzip.compress(res.stdout.encode("utf-8"))
-            # ارفع إلى S3/R2
-            import boto3
-            s3 = boto3.client("s3", endpoint_url=S3_ENDPOINT,
-                              aws_access_key_id=S3_ACCESS, aws_secret_access_key=S3_SECRET,
-                              region_name=os.getenv("S3_REGION", "us-east-1"))
-            s3.put_object(Bucket=S3_BUCKET, Key=fname, Body=compressed)
-            return (True, f"✅ نسخة احتياطية: {fname} ({len(compressed)//1024} KB)")
-        finally:
-            try: _os.unlink(tmp_path)
-            except: pass
-    except Exception as e:
-        logger.error("backup: %s", e)
-        return (False, f"❌ خطأ: {str(e)[:200]}")
-
 def db_add_feedback(uid, text):
     if not db_pool: return True
     c = get_conn()
@@ -327,6 +354,27 @@ def db_add_feedback(uid, text):
         return True
     except Exception as e: c.rollback(); logger.error("feedback: %s", e); return False
     finally: release_conn(c)
+
+# ---------- BACKUP ----------
+def do_backup():
+    if not db_pool: return (False, "قاعدة البيانات غير متصلة")
+    if not BACKUP_ENABLED: return (False, "إعدادات S3/R2 غير مكتملة")
+    try:
+        import subprocess, tempfile, os as _os
+        timestamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+        fname = f"{BACKUP_PREFIX}ksp-{timestamp}.sql.gz"
+        res = subprocess.run(["pg_dump", "--no-owner", "--no-privileges", DATABASE_URL],
+                             capture_output=True, text=True, timeout=300)
+        if res.returncode != 0: return (False, f"pg_dump: {res.stderr[:200]}")
+        compressed = gzip.compress(res.stdout.encode("utf-8"))
+        import boto3
+        s3 = boto3.client("s3", endpoint_url=S3_ENDPOINT, aws_access_key_id=S3_ACCESS,
+                          aws_secret_access_key=S3_SECRET, region_name=os.getenv("S3_REGION", "us-east-1"))
+        s3.put_object(Bucket=S3_BUCKET, Key=fname, Body=compressed)
+        return (True, f"{fname} ({len(compressed)//1024} KB)")
+    except Exception as e:
+        logger.error("backup: %s", e)
+        return (False, str(e)[:200])
 
 # ---------- STAFF ----------
 STAFF = {
@@ -412,6 +460,7 @@ PRODUCTS = {
                 "en":"Premium Iranian dried figs, large size, natural taste."}},
 }
 
+# ---------- TRANSLATIONS ----------
 T = {
     "ar": {"welcome":"🛍️ *أهلاً بك في KSP Express*\n\n*السوق السيادي للمنتجات الإيرانية الأصلية* 🇮🇷\n\n━━━━━━━━━━━━━━━\n🚚 توصيل سريع إلى الخليج والعراق\n💎 منتجات أصلية 100%\n🔒 دفع آمن وضمان استرداد\n━━━━━━━━━━━━━━━\n\n_اختر من القائمة:_",
         "choose_lang":"🌐 *اختر لغتك المفضلة:*","shop":"🛒 تسوق الآن","cart":"🛍️ سلتي","track":"📦 تتبع طلبي",
@@ -438,15 +487,19 @@ T = {
         "feedback_thanks":"🙏 *شكراً لك!*\n\nوصل اقتراحك إلى الإدارة. نسعد بملاحظاتك دائماً.",
         "feedback_forwarded":"📩 *اقتراح جديد من {name}:*\n\n{text}",
         "admin_backup":"💾 نسخ احتياطي","backup_now":"💾 نسخ احتياطي فوري",
-        "backup_running":"⏳ جارٍ إنشاء النسخة الاحتياطية...","backup_done":"✅ {msg}",
-        "backup_failed":"❌ {msg}","backup_disabled":"⚠️ إعدادات النسخ الاحتياطي غير مكتملة.\nأضف متغيرات R2 في Railway.",
+        "backup_done":"✅ {msg}","backup_failed":"❌ {msg}","backup_disabled":"⚠️ إعدادات النسخ الاحتياطي غير مكتملة.",
         "admin_products":"📦 إدارة المنتجات","add_product":"➕ إضافة منتج","add_product_name":"📝 *أدخل اسم المنتج (عربي):*",
         "add_product_desc":"📝 *أدخل وصف المنتج (عربي):*","add_product_price":"💰 *أدخل السعر (رقم فقط):*",
         "add_product_stock":"📦 *أدخل الكمية المتوفرة (رقم):*","add_product_category":"📂 *اختر الفئة:*",
         "add_product_photo":"🖼️ *أرسل صورة المنتج الآن* (أو اكتب `skip`):",
         "add_product_done":"✅ *تم إضافة المنتج بنجاح!*\n\n🏷️ {name}\n💰 ${price}\n📦 {stock} قطعة",
-        "cancel":"❌ إلغاء","product_cancelled":"تم الإلغاء.",
-        "invalid_number":"❌ أدخل رقماً صحيحاً.","invalid_category":"فئة غير صالحة."},
+        "cancel":"❌ إلغاء","product_cancelled":"تم الإلغاء.","invalid_number":"❌ أدخل رقماً صحيحاً.","invalid_category":"فئة غير صالحة.",
+        "search_btn":"🔍 بحث ذكي","fav_btn":"⭐ المفضلة","fav_add":"⭐ إضافة للمفضلة","fav_remove":"💔 إزالة من المفضلة",
+        "search_prompt":"🔍 *البحث الذكي*\n\nاكتب اسم المنتج أو كلمة من وصفه، وسأبحث في كل اللغات...",
+        "search_again":"🔍 بحث جديد","search_results_title":"🔍 *نتائج البحث عن:* `{q}`",
+        "search_results_count":"عدد النتائج: *{n}*",
+        "search_no_results":"😔 *لا نتائج لـ* `{q}`\n\n_جرّب كلمة أخرى أو تصفح الفئات._",
+        "fav_title":"⭐ *مفضلتك:*","fav_empty":"⭐ *لا توجد منتجات في مفضلتك*\n\n_أضف منتجاتك المفضلة بضغطة زر لتجدها بسهولة._"},
     "fa": {"welcome":"🛍️ *به KSP Express خوش آمدید*\n\n*بازار حاکمیتی محصولات اصیل ایرانی* 🇮🇷\n\n━━━━━━━━━━━━━━━\n🚚 ارسال سریع به خلیج فارس و عراق\n💎 محصولات ۱۰۰٪ اصیل\n🔒 پرداخت امن و ضمانت بازگشت\n━━━━━━━━━━━━━━━\n\n_از منو انتخاب کنید:_",
         "choose_lang":"🌐 *زبان مورد نظر خود را انتخاب کنید:*","shop":"🛒 خرید کنید","cart":"🛍️ سبد خرید",
         "track":"📦 پیگیری","wallet":"💳 کیف پول","settings":"⚙️ تنظیمات","feedback":"💬 انتقاد و پیشنهاد","choose_category":"🛒 *دسته‌بندی:*",
@@ -472,15 +525,19 @@ T = {
         "feedback_thanks":"🙏 *متشکریم!*\n\nپیشنهاد شما به مدیریت رسید.",
         "feedback_forwarded":"📩 *پیشنهاد جدید از {name}:*\n\n{text}",
         "admin_backup":"💾 پشتیبان‌گیری","backup_now":"💾 پشتیبان‌گیری فوری",
-        "backup_running":"⏳ در حال ایجاد نسخه پشتیبان...","backup_done":"✅ {msg}",
-        "backup_failed":"❌ {msg}","backup_disabled":"⚠️ تنظیمات پشتیبان‌گیری ناقص است.",
+        "backup_done":"✅ {msg}","backup_failed":"❌ {msg}","backup_disabled":"⚠️ تنظیمات پشتیبان‌گیری ناقص است.",
         "admin_products":"📦 مدیریت محصولات","add_product":"➕ افزودن محصول","add_product_name":"📝 *نام محصول را وارد کنید (عربی):*",
         "add_product_desc":"📝 *توضیحات محصول را وارد کنید (عربی):*","add_product_price":"💰 *قیمت را وارد کنید (عدد):*",
         "add_product_stock":"📦 *موجودی را وارد کنید (عدد):*","add_product_category":"📂 *دسته‌بندی را انتخاب کنید:*",
         "add_product_photo":"🖼️ *تصویر محصول را ارسال کنید* (یا `skip` بنویسید):",
         "add_product_done":"✅ *محصول با موفقیت اضافه شد!*\n\n🏷️ {name}\n💰 ${price}\n📦 {stock} عدد",
-        "cancel":"❌ لغو","product_cancelled":"لغو شد.",
-        "invalid_number":"❌ عدد صحیح وارد کنید.","invalid_category":"دسته نامعتبر."},
+        "cancel":"❌ لغو","product_cancelled":"لغو شد.","invalid_number":"❌ عدد صحیح وارد کنید.","invalid_category":"دسته نامعتبر.",
+        "search_btn":"🔍 جستجوی هوشمند","fav_btn":"⭐ علاقه‌مندی‌ها","fav_add":"⭐ افزودن به علاقه‌مندی","fav_remove":"💔 حذف از علاقه‌مندی",
+        "search_prompt":"🔍 *جستجوی هوشمند*\n\nنام محصول یا کلمه‌ای از توضیحات را بنویسید، در همه زبان‌ها جستجو خواهم کرد...",
+        "search_again":"🔍 جستجوی جدید","search_results_title":"🔍 *نتایج جستجو برای:* `{q}`",
+        "search_results_count":"تعداد نتایج: *{n}*",
+        "search_no_results":"😔 *نتیجه‌ای برای* `{q}` *یافت نشد*\n\n_کلمه دیگری امتحان کنید._",
+        "fav_title":"⭐ *علاقه‌مندی‌های شما:*","fav_empty":"⭐ *هیچ محصولی در علاقه‌مندی‌ها نیست*\n\n_محصولات محبوب خود را با یک کلیک اضافه کنید._"},
     "en": {"welcome":"🛍️ *Welcome to KSP Express*\n\n*Sovereign marketplace for authentic Iranian products* 🇮🇷\n\n━━━━━━━━━━━━━━━\n🚚 Fast delivery to the Gulf & Iraq\n💎 100% authentic products\n🔒 Secure payment & money-back guarantee\n━━━━━━━━━━━━━━━\n\n_Choose from menu:_",
         "choose_lang":"🌐 *Choose your preferred language:*","shop":"🛒 Shop Now","cart":"🛍️ My Cart","track":"📦 Track",
         "wallet":"💳 Wallet","settings":"⚙️ Settings","feedback":"💬 Feedback","choose_category":"🛒 *Choose a category:*",
@@ -506,45 +563,103 @@ T = {
         "feedback_thanks":"🙏 *Thank you!*\n\nYour feedback reached management.",
         "feedback_forwarded":"📩 *New feedback from {name}:*\n\n{text}",
         "admin_backup":"💾 Backup","backup_now":"💾 Backup Now",
-        "backup_running":"⏳ Creating backup...","backup_done":"✅ {msg}",
-        "backup_failed":"❌ {msg}","backup_disabled":"⚠️ Backup settings incomplete. Add R2 variables in Railway.",
+        "backup_done":"✅ {msg}","backup_failed":"❌ {msg}","backup_disabled":"⚠️ Backup settings incomplete.",
         "admin_products":"📦 Manage Products","add_product":"➕ Add Product","add_product_name":"📝 *Enter product name (Arabic):*",
         "add_product_desc":"📝 *Enter product description (Arabic):*","add_product_price":"💰 *Enter price (number only):*",
         "add_product_stock":"📦 *Enter stock quantity (number):*","add_product_category":"📂 *Choose category:*",
         "add_product_photo":"🖼️ *Send product image now* (or type `skip`):",
         "add_product_done":"✅ *Product added successfully!*\n\n🏷️ {name}\n💰 ${price}\n📦 {stock} pcs",
-        "cancel":"❌ Cancel","product_cancelled":"Cancelled.",
-        "invalid_number":"❌ Enter a valid number.","invalid_category":"Invalid category."},
+        "cancel":"❌ Cancel","product_cancelled":"Cancelled.","invalid_number":"❌ Enter a valid number.","invalid_category":"Invalid category.",
+        "search_btn":"🔍 Smart Search","fav_btn":"⭐ Favorites","fav_add":"⭐ Add to Favorites","fav_remove":"💔 Remove from Favorites",
+        "search_prompt":"🔍 *Smart Search*\n\nType product name or a word from its description — I'll search across all languages...",
+        "search_again":"🔍 New Search","search_results_title":"🔍 *Search results for:* `{q}`",
+        "search_results_count":"Results: *{n}*",
+        "search_no_results":"😔 *No results for* `{q}`\n\n_Try another word or browse categories._",
+        "fav_title":"⭐ *Your Favorites:*","fav_empty":"⭐ *No favorites yet*\n\n_Add your favorite products with one click._"},
 }
 
 def t(lang, key, **kw):
     s = T.get(lang, T["ar"]).get(key, T["ar"].get(key, key))
     return s.format(**kw) if kw else s
 
+# ---------- SEARCH ENGINE ----------
+def normalize(text):
+    """تطبيع النص العربي/الفارسي للبحث"""
+    if not text: return ""
+    s = text.strip().lower()
+    # Arabic
+    s = s.replace("أ", "ا").replace("إ", "ا").replace("آ", "ا")
+    s = s.replace("ة", "ه").replace("ى", "ي")
+    s = s.replace("ؤ", "و").replace("ئ", "ي")
+    # Persian
+    s = s.replace("ي", "ی").replace("ك", "ک")
+    return s
+
+def search_products(query):
+    """بحث ذكي في اسم ووصف كل المنتجات بثلاث لغات"""
+    q = normalize(query)
+    if not q: return []
+    words = [w for w in q.split() if w]
+    results = []
+    for pid, p in PRODUCTS.items():
+        all_names = [normalize(p["name"].get(l, "")) for l in ("ar", "fa", "en")]
+        all_descs = [normalize(p["desc"].get(l, "")) for l in ("ar", "fa", "en")]
+        combined = " ".join(all_names + all_descs)
+        score = 0
+        # Full query in name
+        for n in all_names:
+            if q == n: score += 100
+            elif n.startswith(q): score += 30
+            elif q in n: score += 20
+        # Multi-word match
+        matched = sum(1 for w in words if w in combined)
+        if matched == len(words): score += 15
+        elif matched > 0: score += matched * 3
+        # Description match
+        for d in all_descs:
+            if q in d: score += 5
+        if score > 0:
+            results.append((score, pid, p))
+    results.sort(key=lambda x: (-x[0], -x[2].get("rating", 0)))
+    return [(pid, p) for _, pid, p in results[:10]]
+
+# ---------- KEYBOARDS ----------
 def kb_dict(rows):
     return {"inline_keyboard": [[{"text": tx, "callback_data": d} for tx, d in row] for row in rows]}
 def dict_to_tg_kb(d):
     if not d: return None
     return InlineKeyboardMarkup([[InlineKeyboardButton(b["text"], callback_data=b.get("callback_data")) for b in row] for row in d["inline_keyboard"]])
 def lang_rows(): return [[("🇸🇦 العربية", "setlang_ar")], [("🇮🇷 فارسی", "setlang_fa")], [("🇬🇧 English", "setlang_en")]]
+
 def main_menu_rows(lang, uid=None):
     rows = [
         [(t(lang, "shop"), "shop")],
+        [(t(lang, "search_btn"), "search_start"), (t(lang, "fav_btn"), "show_favorites")],
         [(t(lang, "cart"), "cart"), (t(lang, "track"), "track")],
         [(t(lang, "wallet"), "wallet"), (t(lang, "settings"), "settings")],
         [(t(lang, "feedback"), "feedback")],
     ]
     if uid and staff_role(uid): rows.append([(f"🔐 {staff_name(uid)}", "admin")])
     return rows
+
 def settings_rows(lang, uid):
     rows = [[(t(lang, "choose_lang"), "settings_lang")], [(t(lang, "link_btn"), "link_menu")]]
     if staff_role(uid): rows.append([(f"🔐 {staff_name(uid)}", "admin")])
     rows.append([(t(lang, "back_main"), "menu")])
     return rows
+
 def refresh_prompt(uid):
     lang = db_get_lang(uid) or "ar"
     return (t(lang, "need_refresh"), kb_dict([[(t(lang, "refresh_btn"), "force_refresh")]]))
 
+def product_kb(pid, p, lang, is_fav):
+    return kb_dict([
+        [(t(lang, "add_to_cart"), f"add_{pid}")],
+        [(t(lang, "fav_remove") if is_fav else t(lang, "fav_add"), f"fav_toggle_{pid}")],
+        [(t(lang, "back"), f"cat_{p['category']}")]
+    ])
+
+# ---------- FORMATTERS ----------
 def format_product_caption(p, lang):
     stars = "⭐" * int(round(p.get("rating", 5)))
     s = p["stock"]
@@ -578,23 +693,94 @@ def biz_start(uid, fn="", un="", plat="telegram"):
     if not lang: return (T["ar"]["choose_lang"], kb_dict(lang_rows()))
     return (T[lang]["welcome"], kb_dict(main_menu_rows(lang, uid)))
 
+def do_search(query, lang):
+    results = search_products(query)
+    if not results:
+        return (t(lang, "search_no_results", q=query),
+                kb_dict([[(t(lang, "search_again"), "search_start")],
+                         [(t(lang, "back_main"), "menu")]]))
+    lines = [t(lang, "search_results_title", q=query), ""]
+    if len(results) > 1:
+        lines.append(t(lang, "search_results_count", n=len(results)))
+        lines.append("")
+    rows = []
+    for pid, p in results:
+        lines.append(f"• *{p['name'][lang]}* — ${p['price']}")
+        rows.append([(f"{p['name'][lang]} — ${p['price']}", f"prod_{pid}")])
+    rows.append([(t(lang, "search_again"), "search_start")])
+    rows.append([(t(lang, "back_main"), "menu")])
+    return ("\n".join(lines), kb_dict(rows))
+
+def show_favorites(uid, lang):
+    pids = db_get_favorites(uid)
+    valid = [pid for pid in pids if pid in PRODUCTS]
+    if not valid:
+        return (t(lang, "fav_empty"), kb_dict([[(t(lang, "shop"), "shop")], [(t(lang, "back_main"), "menu")]]))
+    lines = [t(lang, "fav_title"), ""]
+    rows = []
+    for pid in valid:
+        p = PRODUCTS[pid]
+        lines.append(f"⭐ *{p['name'][lang]}* — ${p['price']}")
+        rows.append([(p['name'][lang], f"prod_{pid}")])
+    rows.append([(t(lang, "back_main"), "menu")])
+    return ("\n".join(lines), kb_dict(rows))
+
+def handle_product_step(uid, text, lang, fn, un, plat):
+    st = AWAITING_PRODUCT[uid]
+    step = st["step"]
+    txt = text.strip()
+    if txt.lower() in ("cancel", "إلغاء", "لغو"):
+        AWAITING_PRODUCT.pop(uid, None)
+        return (t(lang, "product_cancelled"), kb_dict([[(t(lang, "back_main"), "menu")]]))
+    if step == "name":
+        st["data"]["name_ar"] = txt
+        st["step"] = "desc"
+        return (t(lang, "add_product_desc"), kb_dict([[(t(lang, "cancel"), "cancel_product")]]))
+    if step == "desc":
+        st["data"]["desc_ar"] = txt
+        st["step"] = "price"
+        return (t(lang, "add_product_price"), kb_dict([[(t(lang, "cancel"), "cancel_product")]]))
+    if step == "price":
+        try:
+            st["data"]["price"] = float(txt.replace(",", "."))
+            st["step"] = "stock"
+            return (t(lang, "add_product_stock"), kb_dict([[(t(lang, "cancel"), "cancel_product")]]))
+        except:
+            return (t(lang, "invalid_number"), kb_dict([[(t(lang, "cancel"), "cancel_product")]]))
+    if step == "stock":
+        try:
+            st["data"]["stock"] = int(txt)
+            st["step"] = "category"
+            rows = [[(CATEGORIES[cid][lang], f"pcat_{cid}")] for cid in CATEGORIES]
+            rows.append([(t(lang, "cancel"), "cancel_product")])
+            return (t(lang, "add_product_category"), kb_dict(rows))
+        except:
+            return (t(lang, "invalid_number"), kb_dict([[(t(lang, "cancel"), "cancel_product")]]))
+    if step == "photo":
+        if txt.lower() in ("skip", "تخطي", "پرش"):
+            return handle_product_skip_photo(uid, lang)
+        return (t(lang, "add_product_photo"), kb_dict([[(t(lang, "cancel"), "cancel_product")]]))
+    return (t(lang, "use_start"), kb_dict(main_menu_rows(lang, uid)))
+
 def biz_text(uid, text, plat="telegram", fn="", un=""):
     if not is_synced(uid): return refresh_prompt(uid)
     lang = db_get_lang(uid) or "ar"
-    # اقتراح وانتقاد
+    # 1) Search state (highest priority)
+    if uid in AWAITING_SEARCH:
+        AWAITING_SEARCH.discard(uid)
+        return do_search(text, lang)
+    # 2) Feedback state
     if uid in AWAITING_FEEDBACK:
         AWAITING_FEEDBACK.discard(uid)
         db_add_feedback(uid, text)
-        # أبلغ المدير
-        for admin_id, info in STAFF.items():
+        for aid, info in STAFF.items():
             if info["role"] in ("admin", "manager"):
-                try:
-                    asyncio.create_task(tg_send(admin_id, t("ar", "feedback_forwarded", name=fn or str(uid), text=text), None))
-                except: pass
+                asyncio.create_task(tg_send(aid, t("ar", "feedback_forwarded", name=fn or str(uid), text=text), None))
         return (t(lang, "feedback_thanks"), kb_dict(main_menu_rows(lang, uid)))
-    # إضافة منتج خطوة بخطوة
+    # 3) Product add state
     if uid in AWAITING_PRODUCT:
         return handle_product_step(uid, text, lang, fn, un, plat)
+    # 4) Link state
     if AWAITING_LINK.get(uid):
         code = text.strip().upper()
         if code in LINK_CODES:
@@ -602,42 +788,7 @@ def biz_text(uid, text, plat="telegram", fn="", un=""):
             db_link_accounts(uid, plat, other_uid, other_plat)
             del LINK_CODES[code]; del AWAITING_LINK[uid]
             return (t(lang, "link_success"), kb_dict(main_menu_rows(lang, uid)))
-        else:
-            return (t(lang, "link_invalid"), kb_dict([[(t(lang, "back_main"), "menu")]]))
-    return (t(lang, "use_start"), kb_dict(main_menu_rows(lang, uid)))
-
-def handle_product_step(uid, text, lang, fn, un, plat):
-    """معالجة إدخال نصي لخطوة من خطوات إضافة المنتج"""
-    st = AWAITING_PRODUCT[uid]
-    step = st["step"]
-    if text.strip().lower() in ("cancel", "إلغاء", "لغو"):
-        AWAITING_PRODUCT.pop(uid, None)
-        return (t(lang, "product_cancelled"), kb_dict([[(t(lang, "back_main"), "menu")]]))
-
-    if step == "name":
-        st["data"]["name_ar"] = text.strip()
-        st["step"] = "desc"
-        return (t(lang, "add_product_desc"), kb_dict([[(t(lang, "cancel"), "cancel_product")]]))
-    if step == "desc":
-        st["data"]["desc_ar"] = text.strip()
-        st["step"] = "price"
-        return (t(lang, "add_product_price"), kb_dict([[(t(lang, "cancel"), "cancel_product")]]))
-    if step == "price":
-        try:
-            st["data"]["price"] = float(text.strip().replace(",", "."))
-            st["step"] = "stock"
-            return (t(lang, "add_product_stock"), kb_dict([[(t(lang, "cancel"), "cancel_product")]]))
-        except:
-            return (t(lang, "invalid_number"), kb_dict([[(t(lang, "cancel"), "cancel_product")]]))
-    if step == "stock":
-        try:
-            st["data"]["stock"] = int(text.strip())
-            st["step"] = "category"
-            rows = [[(CATEGORIES[cid][lang], f"pcat_{cid}")] for cid in CATEGORIES]
-            rows.append([(t(lang, "cancel"), "cancel_product")])
-            return (t(lang, "add_product_category"), kb_dict(rows))
-        except:
-            return (t(lang, "invalid_number"), kb_dict([[(t(lang, "cancel"), "cancel_product")]]))
+        return (t(lang, "link_invalid"), kb_dict([[(t(lang, "back_main"), "menu")]]))
     return (t(lang, "use_start"), kb_dict(main_menu_rows(lang, uid)))
 
 def biz_callback(uid, data, fn="", un="", plat="telegram"):
@@ -655,40 +806,38 @@ def biz_callback(uid, data, fn="", un="", plat="telegram"):
     db_upsert_user(uid, fn, un, None, plat)
     lang = db_get_lang(uid) or "ar"
 
-    # زر الاقتراح
+    # === STATE SETTERS (with state clear) ===
+    if data == "search_start":
+        clear_states(uid); AWAITING_SEARCH.add(uid)
+        return (t(lang, "search_prompt"), kb_dict([[(t(lang, "cancel"), "menu")]]))
     if data == "feedback":
-        AWAITING_FEEDBACK.add(uid)
+        clear_states(uid); AWAITING_FEEDBACK.add(uid)
         return (t(lang, "feedback_prompt"), kb_dict([[(t(lang, "back_main"), "menu")]]))
-    # إلغاء إضافة منتج
-    if data == "cancel_product":
-        AWAITING_PRODUCT.pop(uid, None)
-        return (t(lang, "product_cancelled"), kb_dict([[(t(lang, "back_main"), "menu")]]))
-    # اختيار فئة المنتج الجديد
-    if data.startswith("pcat_"):
-        if uid not in AWAITING_PRODUCT:
-            return (t(lang, "use_start"), kb_dict([[(t(lang, "back_main"), "menu")]]))
-        cid = data[5:]
-        if cid not in CATEGORIES:
-            return (t(lang, "invalid_category"), kb_dict([[(t(lang, "cancel"), "cancel_product")]]))
-        st = AWAITING_PRODUCT[uid]
-        st["data"]["category"] = cid
-        st["step"] = "photo"
-        return (t(lang, "add_product_photo"), kb_dict([[(t(lang, "cancel"), "cancel_product")]]))
-    # نسخ احتياطي فوري
-    if data == "adm_backup_now":
-        if staff_role(uid) != "admin": return (None, None)
-        ok, msg = do_backup()
-        return (t(lang, "backup_done" if ok else "backup_failed", msg=msg), kb_dict([[(t(lang, "back"), "admin")]]))
-    # إضافة منتج - بدء
+    if data == "link_enter":
+        clear_states(uid); AWAITING_LINK[uid] = True
+        return (t(lang, "link_enter"), kb_dict([[(t(lang, "back_main"), "menu")]]))
     if data == "adm_add_product":
         if staff_role(uid) not in ("admin", "manager"): return (None, None)
-        AWAITING_PRODUCT[uid] = {"step": "name", "data": {}}
+        clear_states(uid); AWAITING_PRODUCT[uid] = {"step": "name", "data": {}}
         return (t(lang, "add_product_name"), kb_dict([[(t(lang, "cancel"), "cancel_product")]]))
 
+    # === NON-STATE CALLBACKS: clear all states ===
+    clear_states(uid)
+
+    # Cancel product
+    if data == "cancel_product":
+        return (t(lang, "product_cancelled"), kb_dict([[(t(lang, "back_main"), "menu")]]))
+
+    # Product category selection (during add_product)
+    if data.startswith("pcat_"):
+        return (t(lang, "use_start"), kb_dict([[(t(lang, "back_main"), "menu")]]))
+
+    # Menu / settings
     if data == "menu": return (T[lang]["welcome"], kb_dict(main_menu_rows(lang, uid)))
     if data == "settings": return (f"⚙️ *{t(lang, 'settings')}*", kb_dict(settings_rows(lang, uid)))
     if data == "settings_lang": return (t(lang, "choose_lang"), kb_dict(lang_rows()))
 
+    # Shop / browse
     if data == "shop":
         rows = [[(CATEGORIES[cid][lang], f"cat_{cid}")] for cid in CATEGORIES]
         rows.append([(t(lang, "view_cart"), "cart")])
@@ -702,13 +851,15 @@ def biz_callback(uid, data, fn="", un="", plat="telegram"):
         rows.append([(t(lang, "back_cats"), "shop")])
         return (f"*{CATEGORIES[cid][lang]}*\n\n{t(lang, 'choose_product')}", kb_dict(rows))
 
+    # Product card
     if data.startswith("prod_"):
         pid = data[5:]; p = PRODUCTS.get(pid)
         if not p: return (t(lang, "not_found_product"), kb_dict([[(t(lang, "back_cats"), "shop")]]))
+        is_fav = db_is_favorite(uid, pid)
         caption = format_product_caption(p, lang)
-        kb = kb_dict([[(t(lang, "add_to_cart"), f"add_{pid}")], [(t(lang, "back"), f"cat_{p['category']}")]])
-        return ("__PHOTO__", p["image"], caption, kb)
+        return ("__PHOTO__", p["image"], caption, product_kb(pid, p, lang, is_fav))
 
+    # Add to cart
     if data.startswith("add_"):
         pid = data[4:]; p = PRODUCTS.get(pid)
         if not p: return (t(lang, "not_found_product"), kb_dict([[(t(lang, "back_cats"), "shop")]]))
@@ -716,9 +867,32 @@ def biz_callback(uid, data, fn="", un="", plat="telegram"):
         total_items = sum(cart.values())
         total_price = sum(PRODUCTS[k]["price"] * v for k, v in cart.items() if k in PRODUCTS)
         caption = format_added_caption(p, lang, cart[pid], total_items, total_price)
-        kb = kb_dict([[(t(lang, "view_cart"), "cart")], [(t(lang, "continue"), "shop")]])
+        is_fav = db_is_favorite(uid, pid)
+        kb = kb_dict([
+            [(t(lang, "view_cart"), "cart")],
+            [(t(lang, "continue"), "shop")],
+            [(t(lang, "fav_remove") if is_fav else t(lang, "fav_add"), f"fav_toggle_{pid}")]
+        ])
         return ("__PHOTO__", p["image"], caption, kb)
 
+    # Favorite toggle
+    if data.startswith("fav_toggle_"):
+        pid = data[11:]
+        p = PRODUCTS.get(pid)
+        if not p: return (None, None)
+        if db_is_favorite(uid, pid):
+            db_remove_favorite(uid, pid)
+        else:
+            db_add_favorite(uid, pid)
+        is_fav = db_is_favorite(uid, pid)
+        caption = format_product_caption(p, lang)
+        return ("__PHOTO__", p["image"], caption, product_kb(pid, p, lang, is_fav))
+
+    # Show favorites
+    if data == "show_favorites":
+        return show_favorites(uid, lang)
+
+    # Cart
     if data == "cart":
         cart = db_load_cart(uid)
         if not cart: return (t(lang, "cart_empty"), kb_dict([[(t(lang, "shop"), "shop")]]))
@@ -730,6 +904,7 @@ def biz_callback(uid, data, fn="", un="", plat="telegram"):
         lines.append(""); lines.append(f"━━━━━━━━━━━━━━━"); lines.append(t(lang, "cart_total", total=total))
         return ("\n".join(lines), kb_dict([[(t(lang, "checkout"), "checkout")], [(t(lang, "continue"), "shop")]]))
 
+    # Checkout
     if data == "checkout":
         cart = db_load_cart(uid)
         if not cart: return (t(lang, "cart_empty_alert"), kb_dict([[(t(lang, "shop"), "shop")]]))
@@ -740,21 +915,18 @@ def biz_callback(uid, data, fn="", un="", plat="telegram"):
             return (t(lang, "checkout_done", oid=oid, total=total), kb_dict([[(t(lang, "shop"), "shop")], [(t(lang, "back_main"), "menu")]]))
         return ("⚠️ فشل إنشاء الطلب.", kb_dict([[(t(lang, "back"), "cart")]]))
 
+    # Link menu
     if data == "link_menu":
         if db_get_linked(uid): return (t(lang, "link_already"), kb_dict([[(t(lang, "back_main"), "menu")]]))
         rows = [[("🔗 إنشاء رمز", "link_generate")], [("📝 إدخال رمز", "link_enter")], [(t(lang, "back_main"), "menu")]]
         return (t(lang, "link_desc"), kb_dict(rows))
-
     if data == "link_generate":
         if db_get_linked(uid): return (t(lang, "link_already"), kb_dict([[(t(lang, "back_main"), "menu")]]))
         code = f"KSP{secrets.token_hex(2).upper()}"
         LINK_CODES[code] = (uid, plat)
         return (t(lang, "link_generate", code=code), kb_dict([[(t(lang, "back_main"), "menu")]]))
 
-    if data == "link_enter":
-        AWAITING_LINK[uid] = True
-        return (t(lang, "link_enter"), kb_dict([[(t(lang, "back_main"), "menu")]]))
-
+    # Admin
     if data == "admin":
         role = staff_role(uid)
         if not role: return (None, None)
@@ -771,13 +943,17 @@ def biz_callback(uid, data, fn="", un="", plat="telegram"):
     if data == "adm_backup_menu":
         if staff_role(uid) != "admin": return (None, None)
         status = "✅ مُفعّل" if BACKUP_ENABLED else "⚠️ غير مُفعّل"
-        text = f"💾 *النسخ الاحتياطي*\n\n━━━━━━━━━━━━━━━\nالحالة: {status}\nالوجهة: Cloudflare R2\n━━━━━━━━━━━━━━━"
+        text = f"💾 *النسخ الاحتياطي*\n\n━━━━━━━━━━━━━━━\nالحالة: {status}\n━━━━━━━━━━━━━━━"
         rows = [[(t(lang, "backup_now"), "adm_backup_now")], [(t(lang, "back"), "admin")]]
         return (text, kb_dict(rows))
+    if data == "adm_backup_now":
+        if staff_role(uid) != "admin": return (None, None)
+        ok, msg = do_backup()
+        return (t(lang, "backup_done" if ok else "backup_failed", msg=msg), kb_dict([[(t(lang, "back"), "admin")]]))
 
     if data == "adm_products_menu":
         if staff_role(uid) not in ("admin", "manager"): return (None, None)
-        text = f"📦 *إدارة المنتجات*\n\nعدد المنتجات الحالية: *{len(PRODUCTS)}*"
+        text = f"📦 *إدارة المنتجات*\n\nعدد المنتجات: *{len(PRODUCTS)}*"
         rows = [[(t(lang, "add_product"), "adm_add_product")], [(t(lang, "back"), "admin")]]
         return (text, kb_dict(rows))
 
@@ -787,7 +963,6 @@ def biz_callback(uid, data, fn="", un="", plat="telegram"):
         text = (f"📊 *الإحصائيات*\n\n━━━━━━━━━━━━━━━\n🗄️ DB: {db_status}\n"
                 f"👥 المستخدمون: *{db_count('users')}*\n🛒 السلات: *{db_count('carts')}*\n📦 الطلبات: *{db_count('orders')}*")
         return (text, kb_dict([[(t(lang, "back"), "admin")]]))
-
     if data == "adm_orders":
         if not staff_role(uid): return (None, None)
         orders = db_get_orders(15)
@@ -797,7 +972,6 @@ def biz_callback(uid, data, fn="", un="", plat="telegram"):
             oid, ouid, name, total, status, plt, created = o
             lines.append(f"#{oid} — {name or ouid} — *${total}* — `{status}`")
         return ("\n".join(lines), kb_dict([[(t(lang, "back"), "admin")]]))
-
     if data == "adm_users":
         if not staff_role(uid): return (None, None)
         carts = db_get_user_carts(15)
@@ -808,7 +982,6 @@ def biz_callback(uid, data, fn="", un="", plat="telegram"):
             n = sum(items.values()) if items else 0
             lines.append(f"👤 {name or cuid} — *{n}* منتج")
         return ("\n".join(lines), kb_dict([[(t(lang, "back"), "admin")]]))
-
     if data == "adm_staff":
         if staff_role(uid) != "admin": return (None, None)
         lines = "\n".join(f"• *{s['name']}* — `{s['role']}`" for s in STAFF.values())
@@ -821,45 +994,34 @@ def biz_callback(uid, data, fn="", un="", plat="telegram"):
 
 # ---------- PRODUCT PHOTO HANDLER ----------
 def handle_product_photo(uid, photo_file_id, lang):
-    if uid not in AWAITING_PRODUCT:
-        return False
+    if uid not in AWAITING_PRODUCT: return False
     st = AWAITING_PRODUCT[uid]
-    if st["step"] != "photo":
-        return False
+    if st["step"] != "photo": return False
     d = st["data"]
     pid = f"custom_{secrets.token_hex(4)}"
-    image_url = photo_file_id  # Telegram photo file_id (permanent)
-    ok = db_save_product(pid, d["category"], d["price"], d["stock"], image_url,
-                         d["name_ar"], d["name_ar"], d["name_ar"],
-                         d["desc_ar"], d["desc_ar"], d["desc_ar"])
-    PRODUCTS[pid] = {
-        "category": d["category"], "price": d["price"], "stock": d["stock"], "rating": 5.0,
-        "image": image_url,
-        "name": {"ar": d["name_ar"], "fa": d["name_ar"], "en": d["name_ar"]},
-        "desc": {"ar": d["desc_ar"], "fa": d["desc_ar"], "en": d["desc_ar"]},
-    }
+    db_save_product(pid, d["category"], d["price"], d["stock"], photo_file_id,
+                    d["name_ar"], d["name_ar"], d["name_ar"], d["desc_ar"], d["desc_ar"], d["desc_ar"])
+    PRODUCTS[pid] = {"category": d["category"], "price": d["price"], "stock": d["stock"], "rating": 5.0,
+                     "image": photo_file_id,
+                     "name": {"ar": d["name_ar"], "fa": d["name_ar"], "en": d["name_ar"]},
+                     "desc": {"ar": d["desc_ar"], "fa": d["desc_ar"], "en": d["desc_ar"]}}
     AWAITING_PRODUCT.pop(uid, None)
     return (t(lang, "add_product_done", name=d["name_ar"], price=d["price"], stock=d["stock"]),
             kb_dict([[(t(lang, "back_main"), "menu")]]))
 
 def handle_product_skip_photo(uid, lang):
-    if uid not in AWAITING_PRODUCT:
-        return False
+    if uid not in AWAITING_PRODUCT: return False
     st = AWAITING_PRODUCT[uid]
-    if st["step"] != "photo":
-        return False
+    if st["step"] != "photo": return False
     d = st["data"]
     pid = f"custom_{secrets.token_hex(4)}"
     image_url = img(pid)
     db_save_product(pid, d["category"], d["price"], d["stock"], image_url,
-                    d["name_ar"], d["name_ar"], d["name_ar"],
-                    d["desc_ar"], d["desc_ar"], d["desc_ar"])
-    PRODUCTS[pid] = {
-        "category": d["category"], "price": d["price"], "stock": d["stock"], "rating": 5.0,
-        "image": image_url,
-        "name": {"ar": d["name_ar"], "fa": d["name_ar"], "en": d["name_ar"]},
-        "desc": {"ar": d["desc_ar"], "fa": d["desc_ar"], "en": d["desc_ar"]},
-    }
+                    d["name_ar"], d["name_ar"], d["name_ar"], d["desc_ar"], d["desc_ar"], d["desc_ar"])
+    PRODUCTS[pid] = {"category": d["category"], "price": d["price"], "stock": d["stock"], "rating": 5.0,
+                     "image": image_url,
+                     "name": {"ar": d["name_ar"], "fa": d["name_ar"], "en": d["name_ar"]},
+                     "desc": {"ar": d["desc_ar"], "fa": d["desc_ar"], "en": d["desc_ar"]}}
     AWAITING_PRODUCT.pop(uid, None)
     return (t(lang, "add_product_done", name=d["name_ar"], price=d["price"], stock=d["stock"]),
             kb_dict([[(t(lang, "back_main"), "menu")]]))
@@ -1037,8 +1199,6 @@ async def bale_webhook(request):
             else:
                 text, kb = biz_text(uid, txt, "bale", fn, un)
             await bale_send(chat_id, text, kb)
-        elif "photo" in msg if "message" in data else False:
-            pass  # Bale photo upload handled in callback flow
         elif "callback_query" in data:
             cq = data["callback_query"]; u = cq.get("from", {}); uid = u.get("id")
             fn = u.get("first_name", "") or ""; un = u.get("username", "") or ""
@@ -1060,16 +1220,14 @@ async def bale_webhook(request):
     except Exception as e:
         logger.error("Bale webhook: %s", e); return web.Response(text="ok")
 
-# ---------- CRON / SCHEDULED BACKUP ----------
+# ---------- CRON ----------
 async def scheduled_backup_loop():
-    """ينتظر حتى 04:00 UTC ثم يشغّل نسخة احتياطية يومياً."""
     while True:
         try:
             now = datetime.now(timezone.utc)
             target = now.replace(hour=4, minute=0, second=0, microsecond=0)
             if target <= now: target = target.replace(day=now.day + 1)
-            wait = (target - now).total_seconds()
-            await asyncio.sleep(wait)
+            await asyncio.sleep((target - now).total_seconds())
             if BACKUP_ENABLED:
                 ok, msg = do_backup()
                 logger.info("Scheduled backup: %s", msg)
@@ -1096,23 +1254,20 @@ async def main():
             BotCommand("help", "❓ مساعدة"),
         ])
         logger.info("✅ Bot commands menu set")
-    except Exception as e: logger.warning("⚠️ Commands failed: %s", e)
+    except Exception as e: logger.warning("⚠️ Commands: %s", e)
     if BALE_TOKEN:
         r = await bale_api_call("setWebhook", {"url": f"{WEBHOOK_BASE_URL}/bale/webhook"})
         logger.info("✅ Bale webhook: %s", r)
-    # ابدأ حلقة النسخ الاحتياطي اليومي
     if BACKUP_ENABLED:
         asyncio.create_task(scheduled_backup_loop())
-        logger.info("✅ Daily backup scheduler started (04:00 UTC)")
-    else:
-        logger.warning("⚠️ Backup disabled (R2 vars missing)")
+        logger.info("✅ Daily backup scheduler started")
     app = web.Application()
     app.router.add_post("/tg/webhook", tg_webhook)
     app.router.add_post("/bale/webhook", bale_webhook)
     app.router.add_get("/", lambda r: web.Response(text="KSP Express Running"))
     runner = web.AppRunner(app); await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", PORT); await site.start()
-    logger.info("🚀 v1.3 on port %d (DB=%s, TG=%s, Bale=%s, Backup=%s)",
+    logger.info("🚀 v1.4 on port %d (DB=%s, TG=%s, Bale=%s, Backup=%s)",
                 PORT, "OK" if db_pool else "MEM", bool(BOT_TOKEN), bool(BALE_TOKEN),
                 "ON" if BACKUP_ENABLED else "OFF")
     await asyncio.Event().wait()
