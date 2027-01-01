@@ -1,7 +1,7 @@
 """
-KSP Express Bot v1.1: Mandatory Start + Version Sync
+KSP Express Bot v1.2: Product Images + Visual Polish
 """
-import os, json, logging, asyncio, secrets, time
+import os, json, logging, asyncio, secrets
 import psycopg2
 from psycopg2 import pool as pgpool
 import aiohttp
@@ -17,29 +17,20 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 BALE_TOKEN = os.getenv("BALE_BOT_TOKEN", "").strip()
 DATABASE_URL = os.getenv("DATABASE_PUBLIC_URL", "").strip() or os.getenv("DATABASE_URL", "").strip()
 PORT = int(os.getenv("PORT", "8080"))
-
 WEBHOOK_BASE_URL = os.getenv("WEBHOOK_BASE_URL", "").strip().rstrip("/")
 if not WEBHOOK_BASE_URL:
-    domain = os.getenv("RAILWAY_PUBLIC_DOMAIN", "").strip()
-    if domain:
-        WEBHOOK_BASE_URL = f"https://{domain}"
-
+    d = os.getenv("RAILWAY_PUBLIC_DOMAIN", "").strip()
+    if d: WEBHOOK_BASE_URL = f"https://{d}"
 BALE_API = f"https://tapi.bale.ai/bot{BALE_TOKEN}" if BALE_TOKEN else ""
 
-# ---------- SESSION SYNC ----------
-BOT_SESSION_ID = secrets.token_hex(8)  # يتغير مع كل restart
-USER_SYNC_SESSION = {}                  # uid -> session_id
+BOT_SESSION_ID = secrets.token_hex(8)
+USER_SYNC_SESSION = {}
 
 def is_synced(uid):
-    """True إذا كان المستخدم جديد (بلا لغة) أو مُزامن مع الجلسة الحالية"""
-    if db_get_lang(uid) is None:
-        return True  # مستخدم جديد - سيُوجَّه لـ /start
+    if db_get_lang(uid) is None: return True
     return USER_SYNC_SESSION.get(uid) == BOT_SESSION_ID
+def mark_synced(uid): USER_SYNC_SESSION[uid] = BOT_SESSION_ID
 
-def mark_synced(uid):
-    USER_SYNC_SESSION[uid] = BOT_SESSION_ID
-
-# ---------- CACHES ----------
 USER_LANG_CACHE, CART_CACHE, LINK_CODES, AWAITING_LINK, LINKED_CACHE, ORDERS_CACHE = {}, {}, {}, {}, {}, []
 ORDERS_COUNTER = [1000]
 
@@ -134,8 +125,7 @@ def db_link_accounts(u1, p1, u2, p2):
         with c.cursor() as cur:
             for a, b, x, y in [(u1, p1, u2, p2), (u2, p2, u1, p1)]:
                 cur.execute("""INSERT INTO linked_accounts (primary_user_id,primary_platform,linked_user_id,linked_platform)
-                    VALUES (%s,%s,%s,%s) ON CONFLICT (primary_user_id) DO UPDATE SET linked_user_id=EXCLUDED.linked_user_id,linked_platform=EXCLUDED.linked_platform;""",
-                    (a, b, x, y))
+                    VALUES (%s,%s,%s,%s) ON CONFLICT (primary_user_id) DO UPDATE SET linked_user_id=EXCLUDED.linked_user_id,linked_platform=EXCLUDED.linked_platform;""", (a, b, x, y))
             c.commit()
         return True
     except Exception as e: c.rollback(); logger.error("link: %s", e); return False
@@ -247,124 +237,145 @@ STAFF = {
 def staff_role(uid): return STAFF.get(uid, {}).get("role")
 def staff_name(uid): return STAFF.get(uid, {}).get("name")
 
+# ---------- CATEGORIES ----------
 CATEGORIES = {
-    "carpets":     {"ar": "🧵 سجاد", "fa": "🧵 فرش", "en": "🧵 Carpets"},
-    "saffron":     {"ar": "🌾 زعفران", "fa": "🌾 زعفران", "en": "🌾 Saffron"},
-    "nuts":        {"ar": "🥜 مكسرات", "fa": "🥜 آجیل", "en": "🥜 Nuts"},
-    "handicrafts": {"ar": "🎨 حرف يدوية", "fa": "🎨 صنایع دستی", "en": "🎨 Handicrafts"},
-    "food":        {"ar": "🍯 أغذية", "fa": "🍯 مواد غذایی", "en": "🍯 Food"},
+    "carpets":     {"ar": "🧵 السجاد الفاخر",     "fa": "🧵 فرش لوکس",           "en": "🧵 Luxury Carpets"},
+    "saffron":     {"ar": "🌿 الزعفران الأصيل",    "fa": "🌿 زعفران اصیل",        "en": "🌿 Authentic Saffron"},
+    "nuts":        {"ar": "🥜 المكسرات الفاخرة",   "fa": "🥜 آجیل ممتاز",          "en": "🥜 Premium Nuts"},
+    "handicrafts": {"ar": "🎨 الحرف اليدوية",      "fa": "🎨 صنایع دستی",         "en": "🎨 Handicrafts"},
+    "food":        {"ar": "🍯 الأطعمة الطبيعية",   "fa": "🍯 خوراکی طبیعی",       "en": "🍯 Natural Foods"},
 }
 
+# ---------- PRODUCTS (مع صور) ----------
+def img(pid): return f"https://picsum.photos/seed/{pid}/800/600"
+
 PRODUCTS = {
-    "carpet_1": {"category":"carpets","price":1200,"stock":5,"rating":4.9,
+    "carpet_1": {"category":"carpets","price":1200,"stock":5,"rating":4.9,"image":img("carpet1"),
         "name":{"ar":"سجادة كاشان يدوية","fa":"فرش دستباف کاشان","en":"Kashan Handmade Carpet"},
-        "desc":{"ar":"سجادة كاشان يدوية أصلية 100%، 2×3 متر، صوف طبيعي.",
-                "fa":"فرش دستباف اصیل کاشان، ۲×۳ متر، پشم طبیعی.",
-                "en":"100% authentic handmade Kashan carpet, 2×3m, natural wool."}},
-    "carpet_2": {"category":"carpets","price":800,"stock":3,"rating":4.8,
+        "desc":{"ar":"سجادة كاشان يدوية أصلية 100%، مقاس 2×3 متر، صوف طبيعي، تصميم تقليدي فاخر.",
+                "fa":"فرش دستباف اصیل کاشان، اندازه ۲×۳ متر، پشم طبیعی، طرح سنتی لوکس.",
+                "en":"100% authentic handmade Kashan carpet, 2×3m, natural wool, luxury traditional design."}},
+    "carpet_2": {"category":"carpets","price":800,"stock":3,"rating":4.8,"image":img("carpet2"),
         "name":{"ar":"سجادة تبريز فاخرة","fa":"فرش دستباف تبریز","en":"Tabriz Luxury Carpet"},
-        "desc":{"ar":"سجادة تبريز يدوية، 1.5×2.5 متر، حرير وصوف.",
-                "fa":"فرش دستباف تبریز، ۱٫۵×۲٫۵ متر، ابریشم و پشم.",
-                "en":"Handmade Tabriz carpet, 1.5×2.5m, silk and wool."}},
-    "saffron_1": {"category":"saffron","price":45,"stock":100,"rating":5.0,
-        "name":{"ar":"زعفران سمنان 10غ","fa":"زعفران سمنان ۱۰ گرم","en":"Semnan Saffron 10g"},
-        "desc":{"ar":"زعفران سمنان فاخر درجة أولى، 10 غرام.",
-                "fa":"زعفران ممتاز سمنان درجه یک، ۱۰ گرم.",
-                "en":"Premium Semnan saffron, first grade, 10g."}},
-    "saffron_2": {"category":"saffron","price":28,"stock":150,"rating":4.9,
-        "name":{"ar":"زعفران ممتاز 5غ","fa":"زعفران ممتاز ۵ گرم","en":"Premium Saffron 5g"},
-        "desc":{"ar":"زعفران إيراني ممتاز، 5 غرام، علبة هدايا.",
-                "fa":"زعفران ممتاز ایرانی، ۵ گرم، جعبه هدیه.",
-                "en":"Premium Iranian saffron, 5g, gift box."}},
-    "nuts_1": {"category":"nuts","price":35,"stock":80,"rating":4.8,
-        "name":{"ar":"فستق كرمان 1 كغم","fa":"پسته کرمان ۱ کیلوگرم","en":"Kerman Pistachio 1kg"},
-        "desc":{"ar":"فستق كرمان الإيراني، محمص ومملح.",
-                "fa":"پسته کرمان ایرانی، بو داده و شور.",
-                "en":"Iranian Kerman pistachios, roasted and salted."}},
-    "nuts_2": {"category":"nuts","price":22,"stock":120,"rating":4.7,
-        "name":{"ar":"لوز إيراني 1 كغم","fa":"بادام ایرانی ۱ کیلوگرم","en":"Iranian Almond 1kg"},
-        "desc":{"ar":"لوز إيراني فاخر، محمص طبيعي.","fa":"بادام ممتاز ایرانی، بو داده طبیعی.","en":"Premium Iranian almonds, naturally roasted."}},
-    "nuts_3": {"category":"nuts","price":40,"stock":60,"rating":4.9,
-        "name":{"ar":"مكسرات مشكلة فاخرة 1 كغم","fa":"آجیل مخلوط ممتاز ۱ کیلوگرم","en":"Luxury Mixed Nuts 1kg"},
-        "desc":{"ar":"فستق ولوز وكاجو وبندق إيراني.","fa":"پسته، بادام، بادام هندی و فندق ایرانی.","en":"Pistachios, almonds, cashews, hazelnuts."}},
-    "handicraft_1": {"category":"handicrafts","price":95,"stock":15,"rating":4.8,
+        "desc":{"ar":"سجادة تبريز يدوية، مقاس 1.5×2.5 متر، حرير وصوف، تصميم إيراني أصيل.",
+                "fa":"فرش دستباف تبریز، اندازه ۱٫۵×۲٫۵ متر، ابریشم و پشم، طرح اصیل ایرانی.",
+                "en":"Handmade Tabriz carpet, 1.5×2.5m, silk and wool, authentic Iranian design."}},
+    "saffron_1": {"category":"saffron","price":45,"stock":100,"rating":5.0,"image":img("saffron1"),
+        "name":{"ar":"زعفران سمنان — 10 غرام","fa":"زعفران سمنان — ۱۰ گرم","en":"Semnan Saffron — 10g"},
+        "desc":{"ar":"زعفران سمنان فاخر درجة أولى، 10 غرام، لون ورائحة استثنائية.",
+                "fa":"زعفران ممتاز سمنان درجه یک، ۱۰ گرم، رنگ و عطر استثنایی.",
+                "en":"Premium Semnan saffron, first grade, 10g, exceptional color and aroma."}},
+    "saffron_2": {"category":"saffron","price":28,"stock":150,"rating":4.9,"image":img("saffron2"),
+        "name":{"ar":"زعفران ممتاز — 5 غرام","fa":"زعفران ممتاز — ۵ گرم","en":"Premium Saffron — 5g"},
+        "desc":{"ar":"زعفران إيراني ممتاز، 5 غرام، معبأ في علبة هدايا أنيقة.",
+                "fa":"زعفران ممتاز ایرانی، ۵ گرم، بسته‌بندی جعبه هدیه شیک.",
+                "en":"Premium Iranian saffron, 5g, elegant gift box packaging."}},
+    "nuts_1": {"category":"nuts","price":35,"stock":80,"rating":4.8,"image":img("nuts1"),
+        "name":{"ar":"فستق كرمان — 1 كغم","fa":"پسته کرمان — ۱ کیلوگرم","en":"Kerman Pistachio — 1kg"},
+        "desc":{"ar":"فستق كرمان الإيراني الأصلي، محمص ومملح، درجة أولى.",
+                "fa":"پسته کرمان ایرانی اصل، بو داده و شور، درجه یک.",
+                "en":"Authentic Iranian Kerman pistachios, roasted and salted, first grade."}},
+    "nuts_2": {"category":"nuts","price":22,"stock":120,"rating":4.7,"image":img("nuts2"),
+        "name":{"ar":"لوز إيراني — 1 كغم","fa":"بادام ایرانی — ۱ کیلوگرم","en":"Iranian Almond — 1kg"},
+        "desc":{"ar":"لوز إيراني فاخر، محمص طبيعي، غني بالفوائد الصحية.",
+                "fa":"بادام ممتاز ایرانی، بو داده طبیعی، سرشار از خواص.",
+                "en":"Premium Iranian almonds, naturally roasted, rich in health benefits."}},
+    "nuts_3": {"category":"nuts","price":40,"stock":60,"rating":4.9,"image":img("nuts3"),
+        "name":{"ar":"مكسرات مشكلة فاخرة — 1 كغم","fa":"آجیل مخلوط ممتاز — ۱ کیلوگرم","en":"Luxury Mixed Nuts — 1kg"},
+        "desc":{"ar":"تشكيلة فاخرة من الفستق واللوز والكاجو والبندق الإيراني.",
+                "fa":"ترکیبی لوکس از پسته، بادام، بادام هندی و فندق ایرانی.",
+                "en":"Luxury mix of Iranian pistachios, almonds, cashews, and hazelnuts."}},
+    "handicraft_1": {"category":"handicrafts","price":95,"stock":15,"rating":4.8,"image":img("handicraft1"),
         "name":{"ar":"طقم صينية نحاسية","fa":"ست سینی مسی","en":"Copper Tray Set"},
-        "desc":{"ar":"طقم صينية نحاسية منقوشة من أصفهان.","fa":"ست سینی مسی قلم‌زنی از اصفهان.","en":"Copper tray set, hand-engraved from Isfahan."}},
-    "handicraft_2": {"category":"handicrafts","price":55,"stock":25,"rating":4.7,
+        "desc":{"ar":"طقم صينية نحاسية إيرانية منقوشة يدوياً من أصفهان.",
+                "fa":"ست سینی مسی ایرانی، قلم‌زنی دستی از اصفهان.",
+                "en":"Iranian copper tray set, hand-engraved from Isfahan."}},
+    "handicraft_2": {"category":"handicrafts","price":55,"stock":25,"rating":4.7,"image":img("handicraft2"),
         "name":{"ar":"إبريق شاي إيراني","fa":"قوری چای ایرانی","en":"Iranian Teapot"},
-        "desc":{"ar":"إبريق شاي نحاسي بالخط الفارسي.","fa":"قوری چای مسی با خط فارسی.","en":"Copper teapot with Persian calligraphy."}},
-    "handicraft_3": {"category":"handicrafts","price":65,"stock":20,"rating":4.9,
+        "desc":{"ar":"إبريق شاي نحاسي مطعم بالخط الفارسي، صناعة يدوية أصيلة.",
+                "fa":"قوری چای مسی با خط فارسی، ساخت دست اصیل.",
+                "en":"Copper teapot decorated with Persian calligraphy, authentic handmade."}},
+    "handicraft_3": {"category":"handicrafts","price":65,"stock":20,"rating":4.9,"image":img("handicraft3"),
         "name":{"ar":"طبق سيراميك مينائي","fa":"بشقاب سرامیک مینایی","en":"Enamel Ceramic Plate"},
-        "desc":{"ar":"طبق سيراميك إيراني مزخرف، 30 سم.","fa":"بشقاب سرامیک ایرانی مینا، ۳۰ سانتی‌متر.","en":"Iranian ceramic plate, enamel, 30cm."}},
-    "food_1": {"category":"food","price":32,"stock":90,"rating":4.9,
-        "name":{"ar":"عسل جبلي إيراني 1 كغم","fa":"عسل کوهی ایرانی ۱ کیلوگرم","en":"Iranian Mountain Honey 1kg"},
-        "desc":{"ar":"عسل جبلي طبيعي 100%.","fa":"عسل طبیعی کوهی ۱۰۰٪.","en":"100% natural mountain honey."}},
-    "food_2": {"category":"food","price":18,"stock":100,"rating":4.8,
-        "name":{"ar":"تين مجفف 500 غرام","fa":"انجیر خشک ۵۰۰ گرم","en":"Dried Figs 500g"},
-        "desc":{"ar":"تين إيراني مجفف فاخر.","fa":"انجیر خشک ممتاز ایرانی.","en":"Premium Iranian dried figs."}},
+        "desc":{"ar":"طبق سيراميك إيراني مزخرف بألوان الميناء، قطر 30 سم.",
+                "fa":"بشقاب سرامیک ایرانی با رنگ‌آمیزی مینا، قطر ۳۰ سانتی‌متر.",
+                "en":"Iranian ceramic plate decorated with enamel colors, 30cm diameter."}},
+    "food_1": {"category":"food","price":32,"stock":90,"rating":4.9,"image":img("food1"),
+        "name":{"ar":"عسل جبلي إيراني — 1 كغم","fa":"عسل کوهی ایرانی — ۱ کیلوگرم","en":"Iranian Mountain Honey — 1kg"},
+        "desc":{"ar":"عسل جبلي طبيعي 100% من جبال إيران، غني بالفوائد.",
+                "fa":"عسل طبیعی کوهی ۱۰۰٪ از کوه‌های ایران، سرشار از خواص.",
+                "en":"100% natural mountain honey from Iranian mountains, rich in benefits."}},
+    "food_2": {"category":"food","price":18,"stock":100,"rating":4.8,"image":img("food2"),
+        "name":{"ar":"تين مجفف فاخر — 500 غرام","fa":"انجیر خشک ممتاز — ۵۰۰ گرم","en":"Premium Dried Figs — 500g"},
+        "desc":{"ar":"تين إيراني مجفف فاخر، حبة كبيرة، طعم طبيعي لا يُقاوم.",
+                "fa":"انجیر خشک ممتاز ایرانی، دانه درشت، طعم طبیعی.",
+                "en":"Premium Iranian dried figs, large size, natural taste."}},
 }
 
 T = {
-    "ar": {"welcome":"🛍️ *أهلاً بك في KSP Express*\n\nالسوق السيادي للمنتجات الإيرانية الأصلية 🇮🇷\n\n_اختر من القائمة:_",
-        "choose_lang":"🌐 *اختر لغتك:*","shop":"🛒 تسوق الآن","cart":"🛍️ سلتي","track":"📦 تتبع طلبي",
+    "ar": {"welcome":"🛍️ *أهلاً بك في KSP Express*\n\n*السوق السيادي للمنتجات الإيرانية الأصلية* 🇮🇷\n\n━━━━━━━━━━━━━━━\n🚚 توصيل سريع إلى الخليج والعراق\n💎 منتجات أصلية 100%\n🔒 دفع آمن وضمان استرداد\n━━━━━━━━━━━━━━━\n\n_اختر من القائمة:_",
+        "choose_lang":"🌐 *اختر لغتك المفضلة:*","shop":"🛒 تسوق الآن","cart":"🛍️ سلتي","track":"📦 تتبع طلبي",
         "wallet":"💳 رصيدي","settings":"⚙️ الإعدادات","choose_category":"🛒 *اختر الفئة:*",
         "choose_product":"اختر منتجاً:","back":"⬅️ رجوع","back_cats":"⬅️ رجوع للفئات","back_main":"🏠 الرئيسية",
-        "add_to_cart":"➕ أضف إلى السلة","added":"✅ *تمت الإضافة!*\n\n*{name}* — ${price}\nالكمية: *{qty}*",
-        "continue":"⬅️ متابعة التسوق","view_cart":"🛍️ عرض السلة","cart_empty":"🛍️ سلتك فارغة.",
+        "add_to_cart":"➕ أضف إلى السلة","added_title":"تمت الإضافة بنجاح!",
+        "cart_summary":"سلتك الآن","items":"منتج","continue":"⬅️ متابعة التسوق","view_cart":"🛍️ عرض السلة",
+        "cart_empty":"🛍️ *سلتك فارغة*\n\n_ابدأ التسوق الآن واكتشف أجمل المنتجات الإيرانية._",
         "cart_title":"🛍️ *سلتك:*","cart_total":"💰 *الإجمالي: ${total}*","checkout":"✅ إتمام الشراء",
-        "checkout_done":"✅ *تم إنشاء طلبك!*\n\nرقم الطلب: *#{oid}*\nالإجمالي: *${total}*",
+        "checkout_done":"✅ *تم إنشاء طلبك بنجاح!*\n\n━━━━━━━━━━━━━━━\n📋 *رقم الطلب:* #{oid}\n💰 *الإجمالي:* ${total}\n━━━━━━━━━━━━━━━\n\n_سنتواصل معك قريباً لتأكيد الدفع والشحن._",
         "coming_soon":"🚧 *{feature}* — قريباً.","price":"💰 السعر","stock":"📦 المخزون","rating":"⭐ التقييم",
         "pieces":"قطعة","not_found_product":"منتج غير موجود","not_found_category":"فئة غير موجودة",
         "cart_empty_alert":"السلة فارغة","use_start":"🤖 استخدم /start للتسوق.",
         "feature_track":"تتبع الطلب","feature_wallet":"المحفظة",
         "link_btn":"🔗 ربط الحساب","link_desc":"اربط حسابك بين تليجرام وبله لتشارك سلة واحدة",
         "link_generate":"🔗 *رمز الربط:* `{code}`\n\nافتح البوت من المنصة الأخرى ← ⚙️ الإعدادات ← 🔗 ربط ← أدخل الرمز.",
-        "link_enter":"📝 *أدخل رمز الربط:*", "link_success":"✅ *تم الربط!* سلتك الآن مشتركة.",
+        "link_enter":"📝 *أدخل رمز الربط:*","link_success":"✅ *تم الربط بنجاح!* سلتك الآن مشتركة بين المنصتين.",
         "link_invalid":"❌ رمز غير صالح.","link_already":"⚠️ حسابك مرتبط بالفعل.",
         "admin_orders":"📦 الطلبات","admin_users":"👥 المستخدمون","admin_staff":"👔 الموظفون",
         "admin_stats":"📊 إحصائيات","no_orders":"لا توجد طلبات بعد.","no_carts":"لا توجد سلات نشطة.",
-        "need_refresh":"🔄 *تم تحديث البوت!*\n\nاضغط الزر أدناه للمتابعة.",
-        "refresh_btn":"🔄 تحديث الآن"},
-    "fa": {"welcome":"🛍️ *به KSP Express خوش آمدید*\n\nبازار حاکمیتی محصولات اصیل ایرانی 🇮🇷\n\n_از منو انتخاب کنید:_",
-        "choose_lang":"🌐 *زبان را انتخاب کنید:*","shop":"🛒 خرید کنید","cart":"🛍️ سبد خرید","track":"📦 پیگیری",
-        "wallet":"💳 کیف پول","settings":"⚙️ تنظیمات","choose_category":"🛒 *دسته‌بندی:*",
+        "need_refresh":"🔄 *تم تحديث البوت!*\n\nاضغط الزر أدناه للمتابعة.","refresh_btn":"🔄 تحديث الآن",
+        "out_of_stock":"نفد المخزون","low_stock":"متبقي","in_stock":"متوفر"},
+    "fa": {"welcome":"🛍️ *به KSP Express خوش آمدید*\n\n*بازار حاکمیتی محصولات اصیل ایرانی* 🇮🇷\n\n━━━━━━━━━━━━━━━\n🚚 ارسال سریع به خلیج فارس و عراق\n💎 محصولات ۱۰۰٪ اصیل\n🔒 پرداخت امن و ضمانت بازگشت\n━━━━━━━━━━━━━━━\n\n_از منو انتخاب کنید:_",
+        "choose_lang":"🌐 *زبان مورد نظر خود را انتخاب کنید:*","shop":"🛒 خرید کنید","cart":"🛍️ سبد خرید",
+        "track":"📦 پیگیری","wallet":"💳 کیف پول","settings":"⚙️ تنظیمات","choose_category":"🛒 *دسته‌بندی:*",
         "choose_product":"محصول را انتخاب کنید:","back":"⬅️ بازگشت","back_cats":"⬅️ دسته‌بندی‌ها","back_main":"🏠 خانه",
-        "add_to_cart":"➕ افزودن","added":"✅ *اضافه شد!*\n\n*{name}* — ${price}\nتعداد: *{qty}*",
-        "continue":"⬅️ ادامه","view_cart":"🛍️ سبد","cart_empty":"🛍️ سبد خالی است.",
-        "cart_title":"🛍️ *سبد:*","cart_total":"💰 *مجموع: ${total}*","checkout":"✅ تکمیل خرید",
-        "checkout_done":"✅ *سفارش ایجاد شد!*\n\nشماره: *#{oid}*\nمجموع: *${total}*",
+        "add_to_cart":"➕ افزودن به سبد","added_title":"با موفقیت اضافه شد!",
+        "cart_summary":"سبد خرید شما","items":"محصول","continue":"⬅️ ادامه خرید","view_cart":"🛍️ مشاهده سبد",
+        "cart_empty":"🛍️ *سبد خرید خالی است*\n\n_شروع به خرید کنید و زیباترین محصولات ایرانی را کشف کنید._",
+        "cart_title":"🛍️ *سبد خرید:*","cart_total":"💰 *مجموع: ${total}*","checkout":"✅ تکمیل خرید",
+        "checkout_done":"✅ *سفارش با موفقیت ایجاد شد!*\n\n━━━━━━━━━━━━━━━\n📋 *شماره سفارش:* #{oid}\n💰 *مجموع:* ${total}\n━━━━━━━━━━━━━━━\n\n_به‌زودی برای تأیید پرداخت و ارسال با شما تماس می‌گیریم._",
         "coming_soon":"🚧 *{feature}* — به‌زودی.","price":"💰 قیمت","stock":"📦 موجودی","rating":"⭐ امتیاز",
         "pieces":"عدد","not_found_product":"یافت نشد","not_found_category":"دسته یافت نشد",
         "cart_empty_alert":"سبد خالی","use_start":"🤖 از /start استفاده کنید.",
         "feature_track":"پیگیری","feature_wallet":"کیف پول",
         "link_btn":"🔗 اتصال حساب","link_desc":"حساب خود را بین تلگرام و بله متصل کنید",
         "link_generate":"🔗 *کد اتصال:* `{code}`\n\nاز پلتفرم دیگر ← ⚙️ تنظیمات ← 🔗 اتصال ← کد را وارد کنید.",
-        "link_enter":"📝 *کد اتصال را وارد کنید:*", "link_success":"✅ *متصل شد!*",
+        "link_enter":"📝 *کد اتصال را وارد کنید:*","link_success":"✅ *با موفقیت متصل شد!*",
         "link_invalid":"❌ کد نامعتبر.","link_already":"⚠️ قبلاً متصل شده.",
         "admin_orders":"📦 سفارشات","admin_users":"👥 کاربران","admin_staff":"👔 کارمندان",
         "admin_stats":"📊 آمار","no_orders":"سفارشی نیست.","no_carts":"سبد فعالی نیست.",
-        "need_refresh":"🔄 *بله به‌روزرسانی شد!*\n\nبرای ادامه دکمه زیر را بزنید.",
-        "refresh_btn":"🔄 به‌روزرسانی"},
-    "en": {"welcome":"🛍️ *Welcome to KSP Express*\n\nSovereign marketplace for authentic Iranian products 🇮🇷\n\n_Choose from menu:_",
-        "choose_lang":"🌐 *Choose language:*","shop":"🛒 Shop Now","cart":"🛍️ My Cart","track":"📦 Track",
-        "wallet":"💳 Wallet","settings":"⚙️ Settings","choose_category":"🛒 *Category:*",
-        "choose_product":"Choose product:","back":"⬅️ Back","back_cats":"⬅️ Categories","back_main":"🏠 Home",
-        "add_to_cart":"➕ Add","added":"✅ *Added!*\n\n*{name}* — ${price}\nQty: *{qty}*",
-        "continue":"⬅️ Continue","view_cart":"🛍️ Cart","cart_empty":"🛍️ Cart is empty.",
-        "cart_title":"🛍️ *Cart:*","cart_total":"💰 *Total: ${total}*","checkout":"✅ Checkout",
-        "checkout_done":"✅ *Order created!*\n\nOrder #*{oid}*\nTotal: *${total}*",
+        "need_refresh":"🔄 *بله به‌روزرسانی شد!*\n\nبرای ادامه دکمه زیر را بزنید.","refresh_btn":"🔄 به‌روزرسانی",
+        "out_of_stock":"ناموجود","low_stock":"باقی‌مانده","in_stock":"موجود"},
+    "en": {"welcome":"🛍️ *Welcome to KSP Express*\n\n*Sovereign marketplace for authentic Iranian products* 🇮🇷\n\n━━━━━━━━━━━━━━━\n🚚 Fast delivery to the Gulf & Iraq\n💎 100% authentic products\n🔒 Secure payment & money-back guarantee\n━━━━━━━━━━━━━━━\n\n_Choose from menu:_",
+        "choose_lang":"🌐 *Choose your preferred language:*","shop":"🛒 Shop Now","cart":"🛍️ My Cart","track":"📦 Track",
+        "wallet":"💳 Wallet","settings":"⚙️ Settings","choose_category":"🛒 *Choose a category:*",
+        "choose_product":"Choose a product:","back":"⬅️ Back","back_cats":"⬅️ Categories","back_main":"🏠 Home",
+        "add_to_cart":"➕ Add to Cart","added_title":"Added successfully!",
+        "cart_summary":"Your Cart","items":"items","continue":"⬅️ Continue","view_cart":"🛍️ View Cart",
+        "cart_empty":"🛍️ *Your cart is empty*\n\n_Start shopping and discover the finest Iranian products._",
+        "cart_title":"🛍️ *Your Cart:*","cart_total":"💰 *Total: ${total}*","checkout":"✅ Checkout",
+        "checkout_done":"✅ *Order created successfully!*\n\n━━━━━━━━━━━━━━━\n📋 *Order #:* {oid}\n💰 *Total:* ${total}\n━━━━━━━━━━━━━━━\n\n_We'll contact you soon to confirm payment & shipping._",
         "coming_soon":"🚧 *{feature}* — coming soon.","price":"💰 Price","stock":"📦 Stock","rating":"⭐ Rating",
         "pieces":"pcs","not_found_product":"Not found","not_found_category":"Category not found",
         "cart_empty_alert":"Cart empty","use_start":"🤖 Use /start.",
         "feature_track":"Track","feature_wallet":"Wallet",
         "link_btn":"🔗 Link Account","link_desc":"Link between Telegram and Bale to share one cart",
         "link_generate":"🔗 *Your code:* `{code}`\n\nOther platform ← ⚙️ Settings ← 🔗 Link ← Enter code.",
-        "link_enter":"📝 *Enter code:*", "link_success":"✅ *Linked!*",
+        "link_enter":"📝 *Enter code:*","link_success":"✅ *Linked successfully!*",
         "link_invalid":"❌ Invalid.","link_already":"⚠️ Already linked.",
         "admin_orders":"📦 Orders","admin_users":"👥 Users","admin_staff":"👔 Staff",
         "admin_stats":"📊 Stats","no_orders":"No orders.","no_carts":"No active carts.",
-        "need_refresh":"🔄 *Bot updated!*\n\nPress the button below to continue.",
-        "refresh_btn":"🔄 Refresh Now"},
+        "need_refresh":"🔄 *Bot updated!*\n\nPress button below to continue.","refresh_btn":"🔄 Refresh Now",
+        "out_of_stock":"Out of stock","low_stock":"left","in_stock":"in stock"},
 }
 
 def t(lang, key, **kw):
@@ -373,47 +384,63 @@ def t(lang, key, **kw):
 
 def kb_dict(rows):
     return {"inline_keyboard": [[{"text": tx, "callback_data": d} for tx, d in row] for row in rows]}
-
 def dict_to_tg_kb(d):
     if not d: return None
     return InlineKeyboardMarkup([[InlineKeyboardButton(b["text"], callback_data=b.get("callback_data")) for b in row] for row in d["inline_keyboard"]])
-
-def lang_rows():
-    return [[("🇸🇦 العربية", "setlang_ar")], [("🇮🇷 فارسی", "setlang_fa")], [("🇬🇧 English", "setlang_en")]]
-
+def lang_rows(): return [[("🇸🇦 العربية", "setlang_ar")], [("🇮🇷 فارسی", "setlang_fa")], [("🇬🇧 English", "setlang_en")]]
 def main_menu_rows(lang, uid=None):
     rows = [
         [(t(lang, "shop"), "shop")],
         [(t(lang, "cart"), "cart"), (t(lang, "track"), "track")],
         [(t(lang, "wallet"), "wallet"), (t(lang, "settings"), "settings")],
     ]
-    if uid and staff_role(uid):
-        rows.append([(f"🔐 {staff_name(uid)}", "admin")])
+    if uid and staff_role(uid): rows.append([(f"🔐 {staff_name(uid)}", "admin")])
     return rows
-
 def settings_rows(lang, uid):
     rows = [[(t(lang, "choose_lang"), "settings_lang")], [(t(lang, "link_btn"), "link_menu")]]
     if staff_role(uid): rows.append([(f"🔐 {staff_name(uid)}", "admin")])
     rows.append([(t(lang, "back_main"), "menu")])
     return rows
-
 def refresh_prompt(uid):
-    """رسالة إجبارية للتحديث"""
     lang = db_get_lang(uid) or "ar"
     return (t(lang, "need_refresh"), kb_dict([[(t(lang, "refresh_btn"), "force_refresh")]]))
 
+# ---------- CARD FORMATTERS ----------
+def format_product_caption(p, lang):
+    stars = "⭐" * int(round(p.get("rating", 5)))
+    s = p["stock"]
+    if s == 0: stock_line = f"❌ {t(lang, 'out_of_stock')}"
+    elif s <= 5: stock_line = f"⚠️ {s} {t(lang, 'pieces')} ({t(lang, 'low_stock')})"
+    else: stock_line = f"✅ {s} {t(lang, 'pieces')}"
+    return (
+        f"🏷️ *{p['name'][lang]}*\n"
+        f"━━━━━━━━━━━━━━━\n\n"
+        f"📝 {p['desc'][lang]}\n\n"
+        f"━━━━━━━━━━━━━━━\n"
+        f"💰 *${p['price']}*   |   {stock_line}\n"
+        f"⭐ *{p.get('rating', 5)}*  ({stars})"
+    )
+
+def format_added_caption(p, lang, qty, total_items, total_price):
+    return (
+        f"✅ *{t(lang, 'added_title')}*\n"
+        f"━━━━━━━━━━━━━━━\n\n"
+        f"🏷️ *{p['name'][lang]}*\n"
+        f"💰 ${p['price']} × {qty} = *${p['price'] * qty}*\n\n"
+        f"━━━━━━━━━━━━━━━\n"
+        f"🛒 *{t(lang, 'cart_summary')}:* {total_items} {t(lang, 'items')} | *${total_price}*"
+    )
+
+# ---------- BUSINESS LOGIC ----------
 def biz_start(uid, fn="", un="", plat="telegram"):
-    mark_synced(uid)  # ✅ /start يُزامن دائماً
+    mark_synced(uid)
     db_upsert_user(uid, fn, un, None, plat)
     lang = db_get_lang(uid)
     if not lang: return (T["ar"]["choose_lang"], kb_dict(lang_rows()))
     return (T[lang]["welcome"], kb_dict(main_menu_rows(lang, uid)))
 
 def biz_text(uid, text, plat="telegram", fn="", un=""):
-    # فحص الإصدار أولاً
-    if not is_synced(uid):
-        return refresh_prompt(uid)
-    
+    if not is_synced(uid): return refresh_prompt(uid)
     if AWAITING_LINK.get(uid):
         code = text.strip().upper()
         if code in LINK_CODES:
@@ -429,26 +456,19 @@ def biz_text(uid, text, plat="telegram", fn="", un=""):
     return (t(lang, "use_start"), kb_dict(main_menu_rows(lang, uid)))
 
 def biz_callback(uid, data, fn="", un="", plat="telegram"):
-    # 1) زر التحديث الإجباري
     if data == "force_refresh":
-        mark_synced(uid)
-        db_upsert_user(uid, fn, un, None, plat)
+        mark_synced(uid); db_upsert_user(uid, fn, un, None, plat)
         lang = db_get_lang(uid) or "ar"
         return (T[lang]["welcome"], kb_dict(main_menu_rows(lang, uid)))
-    
-    # 2) اختيار اللغة - يُزامن (للمستخدمين الجدد)
+
     if data.startswith("setlang_"):
         nl = data[8:]
         if nl not in T: nl = "ar"
-        mark_synced(uid)
-        db_upsert_user(uid, fn, un, nl, plat)
+        mark_synced(uid); db_upsert_user(uid, fn, un, nl, plat)
         return (T[nl]["welcome"], kb_dict(main_menu_rows(nl, uid)))
-    
-    # 3) فحص الإصدار لكل الأزرار الأخرى
-    if not is_synced(uid):
-        return refresh_prompt(uid)
-    
-    # 4) باقي المنطق
+
+    if not is_synced(uid): return refresh_prompt(uid)
+
     db_upsert_user(uid, fn, un, None, plat)
     lang = db_get_lang(uid) or "ar"
 
@@ -465,24 +485,32 @@ def biz_callback(uid, data, fn="", un="", plat="telegram"):
         cid = data[4:]
         if cid not in CATEGORIES: return (t(lang, "not_found_category"), kb_dict([[(t(lang, "back_cats"), "shop")]]))
         prods = [(pid, p) for pid, p in PRODUCTS.items() if p["category"] == cid]
-        rows = [[(f"{p['name'][lang]} — ${p['price']}", f"prod_{pid}")] for pid, p in prods]
+        rows = [[(f"{p['name'][lang]}  •  ${p['price']}", f"prod_{pid}")] for pid, p in prods]
         rows.append([(t(lang, "back_cats"), "shop")])
         return (f"*{CATEGORIES[cid][lang]}*\n\n{t(lang, 'choose_product')}", kb_dict(rows))
 
     if data.startswith("prod_"):
         pid = data[5:]; p = PRODUCTS.get(pid)
         if not p: return (t(lang, "not_found_product"), kb_dict([[(t(lang, "back_cats"), "shop")]]))
-        stars = "⭐" * int(round(p.get("rating", 5)))
-        text = (f"*{p['name'][lang]}*\n\n{p['desc'][lang]}\n\n{t(lang, 'price')}: *${p['price']}*\n"
-                f"{t(lang, 'stock')}: {p['stock']} {t(lang, 'pieces')}\n{t(lang, 'rating')}: {stars} ({p.get('rating', 5)})")
-        return (text, kb_dict([[(t(lang, "add_to_cart"), f"add_{pid}")], [(t(lang, "back"), f"cat_{p['category']}")]]))
+        caption = format_product_caption(p, lang)
+        kb = kb_dict([
+            [(t(lang, "add_to_cart"), f"add_{pid}")],
+            [(t(lang, "back"), f"cat_{p['category']}")]
+        ])
+        return ("__PHOTO__", p["image"], caption, kb)
 
     if data.startswith("add_"):
         pid = data[4:]; p = PRODUCTS.get(pid)
         if not p: return (t(lang, "not_found_product"), kb_dict([[(t(lang, "back_cats"), "shop")]]))
         cart = db_load_cart(uid); cart[pid] = cart.get(pid, 0) + 1; db_save_cart(uid, cart)
-        return (t(lang, "added", name=p["name"][lang], price=p["price"], qty=cart[pid]),
-                kb_dict([[(t(lang, "view_cart"), "cart")], [(t(lang, "continue"), "shop")]]))
+        total_items = sum(cart.values())
+        total_price = sum(PRODUCTS[k]["price"] * v for k, v in cart.items() if k in PRODUCTS)
+        caption = format_added_caption(p, lang, cart[pid], total_items, total_price)
+        kb = kb_dict([
+            [(t(lang, "view_cart"), "cart")],
+            [(t(lang, "continue"), "shop")]
+        ])
+        return ("__PHOTO__", p["image"], caption, kb)
 
     if data == "cart":
         cart = db_load_cart(uid)
@@ -491,8 +519,8 @@ def biz_callback(uid, data, fn="", un="", plat="telegram"):
         for pid, qty in cart.items():
             if pid in PRODUCTS:
                 p = PRODUCTS[pid]; sub = p["price"] * qty; total += sub
-                lines.append(f"• {p['name'][lang]} × {qty} = ${sub}")
-        lines.append(""); lines.append(t(lang, "cart_total", total=total))
+                lines.append(f"• {p['name'][lang]}\n  {qty} × ${p['price']} = *${sub}*")
+        lines.append(""); lines.append(f"━━━━━━━━━━━━━━━"); lines.append(t(lang, "cart_total", total=total))
         return ("\n".join(lines), kb_dict([[(t(lang, "checkout"), "checkout")], [(t(lang, "continue"), "shop")]]))
 
     if data == "checkout":
@@ -533,7 +561,8 @@ def biz_callback(uid, data, fn="", un="", plat="telegram"):
     if data == "adm_stats":
         if not staff_role(uid): return (None, None)
         db_status = "✅ متصلة" if db_pool else "⚠️ ذاكرة فقط"
-        text = f"📊 *الإحصائيات*\n\n🗄️ DB: {db_status}\n👥 المستخدمون: {db_count('users')}\n🛒 السلات: {db_count('carts')}\n📦 الطلبات: {db_count('orders')}"
+        text = (f"📊 *الإحصائيات*\n\n━━━━━━━━━━━━━━━\n🗄️ DB: {db_status}\n"
+                f"👥 المستخدمون: *{db_count('users')}*\n🛒 السلات: *{db_count('carts')}*\n📦 الطلبات: *{db_count('orders')}*")
         return (text, kb_dict([[(t(lang, "back"), "admin")]]))
 
     if data == "adm_orders":
@@ -542,8 +571,8 @@ def biz_callback(uid, data, fn="", un="", plat="telegram"):
         if not orders: return (t(lang, "no_orders"), kb_dict([[(t(lang, "back"), "admin")]]))
         lines = ["📦 *الطلبات:*\n"]
         for o in orders:
-            oid, ouid, name, total, status, plat, created = o
-            lines.append(f"#{oid} — {name or ouid} — ${total} — `{status}` — {plat or 'tg'}")
+            oid, ouid, name, total, status, plt, created = o
+            lines.append(f"#{oid} — {name or ouid} — *${total}* — `{status}`")
         return ("\n".join(lines), kb_dict([[(t(lang, "back"), "admin")]]))
 
     if data == "adm_users":
@@ -552,14 +581,14 @@ def biz_callback(uid, data, fn="", un="", plat="telegram"):
         if not carts: return (t(lang, "no_carts"), kb_dict([[(t(lang, "back"), "admin")]]))
         lines = ["👥 *السلات النشطة:*\n"]
         for c in carts:
-            cuid, name, items, updated = c
+            cuid, name, items, _ = c
             n = sum(items.values()) if items else 0
-            lines.append(f"👤 {name or cuid} — {n} منتج")
+            lines.append(f"👤 {name or cuid} — *{n}* منتج")
         return ("\n".join(lines), kb_dict([[(t(lang, "back"), "admin")]]))
 
     if data == "adm_staff":
         if staff_role(uid) != "admin": return (None, None)
-        lines = "\n".join(f"• {s['name']} — `{s['role']}`" for s in STAFF.values())
+        lines = "\n".join(f"• *{s['name']}* — `{s['role']}`" for s in STAFF.values())
         return (f"👔 *الموظفون*\n\n{lines}", kb_dict([[(t(lang, "back"), "admin")]]))
 
     if data in ("track", "wallet"):
@@ -567,6 +596,7 @@ def biz_callback(uid, data, fn="", un="", plat="telegram"):
 
     return (t(lang, "use_start"), kb_dict(main_menu_rows(lang, uid)))
 
+# ---------- TELEGRAM ----------
 tg_bot = None
 
 async def tg_send(chat_id, text, kb_data=None, edit_msg_id=None):
@@ -581,6 +611,47 @@ async def tg_send(chat_id, text, kb_data=None, edit_msg_id=None):
         if "message is not modified" in str(e).lower(): return
         logger.error("TG send: %s", e)
 
+async def tg_send_photo(chat_id, photo_url, caption, kb_data=None, edit_msg_id=None):
+    if not tg_bot: return
+    kb = dict_to_tg_kb(kb_data) if kb_data else None
+    try:
+        if edit_msg_id:
+            await tg_bot.edit_message_caption(chat_id=chat_id, message_id=edit_msg_id, caption=caption, reply_markup=kb, parse_mode=ParseMode.MARKDOWN)
+        else:
+            await tg_bot.send_photo(chat_id=chat_id, photo=photo_url, caption=caption, reply_markup=kb, parse_mode=ParseMode.MARKDOWN)
+    except Exception as e:
+        if "message is not modified" in str(e).lower(): return
+        logger.error("TG send_photo: %s", e)
+        # Fallback: try sending as text
+        try:
+            if edit_msg_id:
+                await tg_bot.edit_message_text(chat_id=chat_id, message_id=edit_msg_id, text=caption, reply_markup=kb, parse_mode=ParseMode.MARKDOWN)
+            else:
+                await tg_bot.send_message(chat_id=chat_id, text=caption, reply_markup=kb, parse_mode=ParseMode.MARKDOWN)
+        except: pass
+
+async def tg_delete(chat_id, message_id):
+    try: await tg_bot.delete_message(chat_id=chat_id, message_id=message_id)
+    except: pass
+
+async def handle_tg_response(chat_id, msg_id, resp, current_is_photo):
+    is_photo = isinstance(resp, tuple) and len(resp) == 4 and resp[0] == "__PHOTO__"
+    if is_photo:
+        _, photo_url, caption, kb = resp
+        if current_is_photo:
+            await tg_send_photo(chat_id, photo_url, caption, kb, edit_msg_id=msg_id)
+        else:
+            await tg_delete(chat_id, msg_id)
+            await tg_send_photo(chat_id, photo_url, caption, kb)
+    else:
+        text, kb = resp
+        if text is None: return
+        if current_is_photo:
+            await tg_delete(chat_id, msg_id)
+            await tg_send(chat_id, text, kb)
+        else:
+            await tg_send(chat_id, text, kb, edit_msg_id=msg_id)
+
 async def tg_webhook(request):
     try:
         data = await request.json()
@@ -592,21 +663,22 @@ async def tg_webhook(request):
             elif txt.startswith("/shop"):
                 text, kb = biz_callback(uid, "shop", u.first_name or "", u.username or "", "telegram")
             elif txt.startswith("/lang"):
-                if not is_synced(uid):
-                    text, kb = refresh_prompt(uid)
-                else:
-                    lang = db_get_lang(uid) or "ar"; text, kb = t(lang, "choose_lang"), kb_dict(lang_rows())
+                if not is_synced(uid): text, kb = refresh_prompt(uid)
+                else: lang = db_get_lang(uid) or "ar"; text, kb = t(lang, "choose_lang"), kb_dict(lang_rows())
             else:
                 text, kb = biz_text(uid, txt, "telegram", u.first_name or "", u.username or "")
             await tg_send(update.message.chat_id, text, kb)
         elif update.callback_query:
             q = update.callback_query; await q.answer(); u = q.from_user; uid = u.id
-            text, kb = biz_callback(uid, q.data, u.first_name or "", u.username or "", "telegram")
-            if text and q.message: await tg_send(q.message.chat_id, text, kb, edit_msg_id=q.message.message_id)
+            cur_photo = bool(q.message.photo) if q.message and hasattr(q.message, 'photo') else False
+            resp = biz_callback(uid, q.data, u.first_name or "", u.username or "", "telegram")
+            if q.message:
+                await handle_tg_response(q.message.chat_id, q.message.message_id, resp, cur_photo)
         return web.Response(text="ok")
     except Exception as e:
         logger.error("TG webhook: %s", e); return web.Response(text="ok")
 
+# ---------- BALE ----------
 async def bale_api_call(method, payload):
     if not BALE_TOKEN: return None
     url = f"{BALE_API}/{method}"
@@ -630,6 +702,47 @@ async def bale_send(chat_id, text, kb_data=None, edit_msg_id=None):
         if kb_data: p["reply_markup"] = kb_data
         await bale_api_call("sendMessage", p)
 
+async def bale_send_photo(chat_id, photo_url, caption, kb_data=None, edit_msg_id=None):
+    if edit_msg_id:
+        p = {"chat_id": chat_id, "message_id": edit_msg_id, "caption": caption, "parse_mode": "Markdown"}
+        if kb_data: p["reply_markup"] = kb_data
+        r = await bale_api_call("editMessageCaption", p)
+        if not r:
+            await bale_api_call("deleteMessage", {"chat_id": chat_id, "message_id": edit_msg_id})
+            p2 = {"chat_id": chat_id, "photo": photo_url, "caption": caption, "parse_mode": "Markdown"}
+            if kb_data: p2["reply_markup"] = kb_data
+            await bale_api_call("sendPhoto", p2)
+    else:
+        p = {"chat_id": chat_id, "photo": photo_url, "caption": caption, "parse_mode": "Markdown"}
+        if kb_data: p["reply_markup"] = kb_data
+        r = await bale_api_call("sendPhoto", p)
+        if not r:
+            # Fallback to text
+            p2 = {"chat_id": chat_id, "text": caption, "parse_mode": "Markdown"}
+            if kb_data: p2["reply_markup"] = kb_data
+            await bale_api_call("sendMessage", p2)
+
+async def bale_delete(chat_id, message_id):
+    await bale_api_call("deleteMessage", {"chat_id": chat_id, "message_id": message_id})
+
+async def handle_bale_response(chat_id, msg_id, resp, current_is_photo):
+    is_photo = isinstance(resp, tuple) and len(resp) == 4 and resp[0] == "__PHOTO__"
+    if is_photo:
+        _, photo_url, caption, kb = resp
+        if current_is_photo:
+            await bale_send_photo(chat_id, photo_url, caption, kb, edit_msg_id=msg_id)
+        else:
+            await bale_delete(chat_id, msg_id)
+            await bale_send_photo(chat_id, photo_url, caption, kb)
+    else:
+        text, kb = resp
+        if text is None: return
+        if current_is_photo:
+            await bale_delete(chat_id, msg_id)
+            await bale_send(chat_id, text, kb)
+        else:
+            await bale_send(chat_id, text, kb, edit_msg_id=msg_id)
+
 async def bale_webhook(request):
     try:
         data = await request.json()
@@ -642,10 +755,8 @@ async def bale_webhook(request):
             elif txt.startswith("/shop"):
                 text, kb = biz_callback(uid, "shop", fn, un, "bale")
             elif txt.startswith("/lang"):
-                if not is_synced(uid):
-                    text, kb = refresh_prompt(uid)
-                else:
-                    lang = db_get_lang(uid) or "ar"; text, kb = t(lang, "choose_lang"), kb_dict(lang_rows())
+                if not is_synced(uid): text, kb = refresh_prompt(uid)
+                else: lang = db_get_lang(uid) or "ar"; text, kb = t(lang, "choose_lang"), kb_dict(lang_rows())
             else:
                 text, kb = biz_text(uid, txt, "bale", fn, un)
             await bale_send(chat_id, text, kb)
@@ -654,14 +765,25 @@ async def bale_webhook(request):
             fn = u.get("first_name", "") or ""; un = u.get("username", "") or ""
             dstr = cq.get("data", ""); msg = cq.get("message") or {}
             chat_id = msg.get("chat", {}).get("id", uid); mid = msg.get("message_id")
+            cur_photo = "photo" in msg if msg else False
             await bale_api_call("answerCallbackQuery", {"callback_query_id": cq.get("id")})
-            text, kb = biz_callback(uid, dstr, fn, un, "bale")
-            if text and mid: await bale_send(chat_id, text, kb, edit_msg_id=mid)
-            elif text: await bale_send(chat_id, text, kb)
+            resp = biz_callback(uid, dstr, fn, un, "bale")
+            if mid:
+                await handle_bale_response(chat_id, mid, resp, cur_photo)
+            else:
+                # No message id (edge case) - send new
+                is_photo = isinstance(resp, tuple) and len(resp) == 4 and resp[0] == "__PHOTO__"
+                if is_photo:
+                    _, photo_url, caption, kb = resp
+                    await bale_send_photo(chat_id, photo_url, caption, kb)
+                else:
+                    text, kb = resp
+                    if text: await bale_send(chat_id, text, kb)
         return web.Response(text="ok")
     except Exception as e:
         logger.error("Bale webhook: %s", e); return web.Response(text="ok")
 
+# ---------- MAIN ----------
 async def main():
     global tg_bot
     init_db()
@@ -672,7 +794,6 @@ async def main():
         await tg_bot.set_webhook(f"{WEBHOOK_BASE_URL}/tg/webhook", drop_pending_updates=True)
         logger.info("✅ TG webhook: %s/tg/webhook", WEBHOOK_BASE_URL)
     except Exception as e: logger.error("❌ TG webhook: %s", e)
-    # Bot commands menu (persistent ☰ button)
     try:
         await tg_bot.set_my_commands([
             BotCommand("start", "🔄 بدء / تحديث البوت"),
@@ -681,8 +802,7 @@ async def main():
             BotCommand("help", "❓ مساعدة"),
         ])
         logger.info("✅ Bot commands menu set")
-    except Exception as e:
-        logger.warning("⚠️ Commands failed: %s", e)
+    except Exception as e: logger.warning("⚠️ Commands failed: %s", e)
     if BALE_TOKEN:
         r = await bale_api_call("setWebhook", {"url": f"{WEBHOOK_BASE_URL}/bale/webhook"})
         logger.info("✅ Bale webhook: %s", r)
@@ -692,7 +812,7 @@ async def main():
     app.router.add_get("/", lambda r: web.Response(text="KSP Express Running"))
     runner = web.AppRunner(app); await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", PORT); await site.start()
-    logger.info("🚀 v1.1 on port %d (DB=%s, TG=%s, Bale=%s, session=%s)",
+    logger.info("🚀 v1.2 on port %d (DB=%s, TG=%s, Bale=%s, session=%s)",
                 PORT, "OK" if db_pool else "MEM", bool(BOT_TOKEN), bool(BALE_TOKEN), BOT_SESSION_ID)
     await asyncio.Event().wait()
 
